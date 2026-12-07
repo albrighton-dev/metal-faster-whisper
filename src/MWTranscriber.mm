@@ -3062,6 +3062,14 @@ static ctranslate2::ComputeType mwComputeTypeToCT2(MWComputeType type) {
     }
 }
 
+- (void)releaseCachedMemory {
+    try {
+        ctranslate2::get_allocator(ctranslate2::Device::MPS).clear_cache();
+    } catch (...) {
+        // Nothing to release, or no MPS device: leave it.
+    }
+}
+
 // ── Manual memory management (no ARC) ───────────────────────────────────────
 
 - (void)dealloc {

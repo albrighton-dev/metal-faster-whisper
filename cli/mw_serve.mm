@@ -41,6 +41,7 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <map>
 #include <memory>
 #include <netdb.h>
@@ -551,6 +552,20 @@ std::vector<float> speechProbabilities(const std::vector<float> &audio) {
 
 void scheduleStep(std::shared_ptr<StreamSession> session);
 
+/// The process's memory footprint in MB as Activity Monitor counts it,
+/// GPU buffers included (RSS leaves those out). -1 if unknown.
+long footprintMB() {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (long)(info.phys_footprint / (1024 * 1024));
+}
+
+/// --verbose: the footprint at a point in start-up or after a step.
+void logMemory(const char *when) {
+    if (gState.verbose) fprintf(stderr, "memory: %ld MB %s\n", footprintMB(), when);
+}
+
 /// One stderr line per stream step (--verbose): what it decided, on how much
 /// audio, how much of it the VAD called speech, how long each part took and
 /// what it heard. For finding out why live text is slow or missing.
@@ -560,10 +575,10 @@ void logStep(const StepPlan &plan, const std::vector<float> &probs, size_t sampl
     const size_t kind = (size_t)plan.kind;
     size_t speech = 0;
     for (float p : probs) speech += p >= kSpeechThreshold ? 1 : 0;
-    fprintf(stderr, "stream step%s: %s, %.2fs audio, %zu/%zu windows speech (%s), vad %.0f ms, decode %.0f ms: \"%s\"\n",
+    fprintf(stderr, "stream step%s: %s, %.2fs audio, %zu/%zu windows speech (%s), vad %.0f ms, decode %.0f ms, %ld MB: \"%s\"\n",
             final ? " (end)" : "", kind < sizeof kKinds / sizeof *kKinds ? kKinds[kind] : "?",
             (double)samples / kStreamSampleRate, speech, probs.size(), gState.vad ? "silero" : "energy",
-            vadSeconds * 1000, decodeSeconds * 1000, text.c_str());
+            vadSeconds * 1000, decodeSeconds * 1000, footprintMB(), text.c_str());
 }
 
 /// One step for `session`: plan on a snapshot of its audio, transcribe if the
@@ -905,7 +920,10 @@ int MWRunServe(int argc, const char *argv[]) {
         fprintf(stderr, "Error: %s\n", [[error localizedDescription] UTF8String]);
         return 1;
     }
-    if (opts.verbose) fprintf(stderr, "Loading model from %s...\n", [modelPath UTF8String]);
+    if (opts.verbose) {
+        fprintf(stderr, "memory: %ld MB before loading the model\n", footprintMB());
+        fprintf(stderr, "Loading model from %s...\n", [modelPath UTF8String]);
+    }
     MWTranscriber *transcriber = [[MWTranscriber alloc] initWithModelPath:modelPath
                                                               computeType:opts.computeType
                                                                     error:&error];
@@ -913,6 +931,8 @@ int MWRunServe(int argc, const char *argv[]) {
         fprintf(stderr, "Error: Failed to load model: %s\n", [[error localizedDescription] UTF8String]);
         return 1;
     }
+
+    if (opts.verbose) fprintf(stderr, "memory: %ld MB after loading the model\n", footprintMB());
 
     MWVoiceActivityDetector *vad = nil;
     if (!opts.vadModelPath.empty()) {
@@ -958,6 +978,11 @@ int MWRunServe(int argc, const char *argv[]) {
             fprintf(stderr, "Warning: Warm-up failed: %s\n", e.what());
         }
     }
+    // The warm-up's working buffers stay in the Metal allocator's cache
+    // otherwise; steps take what they need again.
+    logMemory("after the warm-up");
+    [transcriber releaseCachedMemory];
+    logMemory("after releasing cached GPU buffers");
 
     int listenFd = address.isUnix ? listenUnix(address.path) : listenTCP(address.host, address.port);
     if (listenFd < 0) {
