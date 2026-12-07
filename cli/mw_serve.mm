@@ -58,6 +58,9 @@
 
 using namespace mwserve;
 
+// MWHelpers.h: turns on the library's MWLog lines (generate failures etc.).
+extern BOOL MWDebugLoggingEnabled;
+
 namespace {
 
 /// Listen address when --listen is not given.
@@ -1068,6 +1071,9 @@ int MWRunServe(int argc, const char *argv[]) {
     gState.modelName = opts.model;
     gState.defaultLanguage = opts.language;
     gState.verbose = opts.verbose;
+    // The library's own diagnostics (e.g. a failed generate, which otherwise
+    // just yields no text) go to stderr too.
+    if (opts.verbose) MWDebugLoggingEnabled = YES;
 
     warmUp(transcriber, "the model", opts.language);
     if (liveTranscriber) warmUp(liveTranscriber, "the live model", opts.language);
