@@ -84,9 +84,13 @@ target_link_libraries(MetalWhisper
 target_compile_options(MetalWhisper PRIVATE -fno-objc-arc)
 
 set(MW_LIB_INSTALL_RPATH "@loader_path;@loader_path/../lib")
+set(MW_EXE_INSTALL_RPATH "@loader_path/../lib")
 if(NOT MW_BUNDLE_DEPENDENCIES)
     # CTranslate2's install name is @rpath/..., so point at where it lives.
+    # Executables need it too: CTranslate2 is a PUBLIC dependency of
+    # MetalWhisper, so they link (and load) it directly.
     list(APPEND MW_LIB_INSTALL_RPATH "${CT2_INSTALL_PREFIX}/lib")
+    list(APPEND MW_EXE_INSTALL_RPATH "${CT2_INSTALL_PREFIX}/lib")
 endif()
 
 # Set library version and install name
@@ -120,7 +124,7 @@ target_link_libraries(mw_cli
 target_compile_options(mw_cli PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc>)
 set_target_properties(mw_cli PROPERTIES
     OUTPUT_NAME metalwhisper
-    INSTALL_RPATH "@loader_path/../lib"
+    INSTALL_RPATH "${MW_EXE_INSTALL_RPATH}"
     BUILD_RPATH "${CMAKE_BINARY_DIR};${CT2_INSTALL_PREFIX}/lib;${ONNXRUNTIME_DIR}/lib"
     MACOSX_RPATH ON
 )
@@ -147,7 +151,7 @@ foreach(test_source ${MW_TESTS})
     target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_options(${test_name} PRIVATE -fno-objc-arc)
     set_target_properties(${test_name} PROPERTIES
-        INSTALL_RPATH "@loader_path/../lib"
+        INSTALL_RPATH "${MW_EXE_INSTALL_RPATH}"
         BUILD_RPATH "${CMAKE_BINARY_DIR};${CT2_INSTALL_PREFIX}/lib;${ONNXRUNTIME_DIR}/lib"
         MACOSX_RPATH ON
     )

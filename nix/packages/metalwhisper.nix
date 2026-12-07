@@ -63,6 +63,14 @@ pkgs.stdenv.mkDerivation {
       --set-default METALWHISPER_FFMPEG ${lib.getExe ffmpeg}
   '';
 
+  # Catches libraries the binary can't find (dyld fails before main).
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    $out/bin/metalwhisper --version
+    runHook postInstallCheck
+  '';
+
   passthru = {
     inherit ctranslate2 onnxruntime vadModel;
   };
