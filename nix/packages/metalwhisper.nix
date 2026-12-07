@@ -15,10 +15,12 @@ let
     ];
   };
 
-  # Silero VAD v6, for `--vad`. v6.3 is the same file as master today.
+  # Silero VAD v6 as faster-whisper ships it (inputs input/h/c, outputs
+  # speech_probs/hn/cn), which MWVoiceActivityDetector expects. The upstream
+  # silero-vad file has a different interface (input/state/sr).
   vadModel = pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx";
-    hash = "sha256-9vRAe0HgXid+f1z9m5rpV7Hf52PGB2qTRzTAtEjgmzE=";
+    url = "https://raw.githubusercontent.com/SYSTRAN/faster-whisper/6cb639e70786aea42b9233006ae60eaf07190bdb/faster_whisper/assets/silero_vad_v6.onnx";
+    hash = "sha256-kU/ZisCnPWm6HnDJsdZqy3QO/5BQDf3gi4mpYbFopqk=";
   };
 
   ffmpeg = pkgs.ffmpeg-headless;
