@@ -208,7 +208,10 @@ metalwhisper *.mp3 \-\-model turbo \-\-output\-format srt \-\-output\-dir ./out
 Default cache directory for downloaded models.
 .SH ENVIRONMENT
 .TP
-No environment variables are currently used.
+.B METALWHISPER_FFMPEG
+Path to the ffmpeg binary used to decode formats AVFoundation can't read
+(e.g. webm). Without it, the Homebrew and MacPorts locations, /usr/bin and
+then \fBPATH\fR are searched. The Nix package sets it.
 .SH NOTES
 MetalWhisper requires macOS 14 (Sonoma) or later on Apple Silicon (M1 or newer).
 .PP

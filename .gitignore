@@ -50,3 +50,7 @@ tests/test_swift
 # Temporary files
 tmp/*
 !tmp/.gitkeep
+
+# Nix
+result
+result-*

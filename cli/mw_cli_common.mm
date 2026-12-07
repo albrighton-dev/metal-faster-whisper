@@ -27,6 +27,16 @@ NSString *MWCLIFindVadModel(void) {
     NSString *fwVadPath = [fwBundle pathForResource:@"silero_vad_v6" ofType:@"onnx"];
     if (fwVadPath) return fwVadPath;
 
+    // Installed beside the binary: <prefix>/bin/metalwhisper ->
+    // <prefix>/share/metalwhisper/models (CMake install, Nix package).
+    NSString *exe = [[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath];
+    if (exe) {
+        NSString *prefix = [[exe stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+        NSString *besideBinary =
+            [prefix stringByAppendingPathComponent:@"share/metalwhisper/models/silero_vad_v6.onnx"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:besideBinary]) return besideBinary;
+    }
+
     NSArray *candidates = @[
         @"/opt/homebrew/opt/metalwhisper/share/metalwhisper/models/silero_vad_v6.onnx",
         @"/opt/homebrew/share/metalwhisper/models/silero_vad_v6.onnx",

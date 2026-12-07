@@ -422,6 +422,21 @@ This produces:
 - `metalwhisper` -- CLI binary
 - `libMetalWhisper.dylib` -- framework library
 
+### Building with Nix
+
+The flake (built on [numtide/blueprint](https://github.com/numtide/blueprint), files under `nix/`) fetches the same CTranslate2 Metal dylib and headers as the setup script, ONNX Runtime from nixpkgs and the Silero VAD model, then builds with CMake:
+
+```bash
+nix build                     # ./result/bin/metalwhisper
+nix run . -- serve --model turbo --listen ~/.cache/metalwhisper/serve.sock
+nix profile install .         # put metalwhisper on PATH
+nix develop                   # cmake, ffmpeg and the dependencies, then:
+cmake -B build $METALWHISPER_CMAKE_FLAGS && cmake --build build -j
+nix flake check               # test_serve_http (runs on Linux too) + the package
+```
+
+The package is `aarch64-darwin` only. It wraps `metalwhisper` so the decoder uses nixpkgs' ffmpeg for formats AVFoundation can't read (webm); outside Nix, set `METALWHISPER_FFMPEG` to pick an ffmpeg, otherwise Homebrew/MacPorts paths and then `PATH` are searched. CMake options packagers can use: `-DMW_BUNDLE_DEPENDENCIES=OFF` (don't copy the CTranslate2/ONNX Runtime dylibs into the prefix), `-DMW_BUILD_TESTS=OFF`, `-DONNXRUNTIME_DIR=…`, `-DMW_VAD_MODEL=…` (installed to `share/metalwhisper/models`, where the CLI looks first).
+
 ## Project Structure
 
 ```
@@ -443,6 +458,7 @@ cli/
   serve/MWServeHTTP.*     HTTP/1.1 and multipart parsing (plain C++)
 tests/
   test_m*.mm              Test suites (~134 tests)
+flake.nix, nix/           Nix flake (blueprint): package, devshell, checks
 ```
 
 ## Documentation

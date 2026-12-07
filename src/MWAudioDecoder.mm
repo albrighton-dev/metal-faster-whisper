@@ -8,18 +8,41 @@
 
 #include <stdexcept>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 
 // ── ffmpeg path discovery ─────────────────────────────────────────────────────
+// Environment variable naming an ffmpeg binary; wins over every other lookup.
+// Packagers (e.g. the Nix flake) set it so the decoder uses their ffmpeg.
+static const char *const kMWFFmpegEnvVar = "METALWHISPER_FFMPEG";
+
 static NSString *MWFindFFmpeg(void) {
-    // Common install locations (Homebrew arm64, Homebrew x86, MacPorts, system PATH)
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    const char *fromEnv = getenv(kMWFFmpegEnvVar);
+    if (fromEnv && fromEnv[0] != '\0') {
+        NSString *path = [fm stringWithFileSystemRepresentation:fromEnv length:strlen(fromEnv)];
+        if ([fm isExecutableFileAtPath:path]) return path;
+    }
+
+    // Common install locations (Homebrew arm64, Homebrew x86, MacPorts, system)
     NSArray<NSString *> *candidates = @[
         @"/opt/homebrew/bin/ffmpeg",
         @"/usr/local/bin/ffmpeg",
         @"/opt/local/bin/ffmpeg",
         @"/usr/bin/ffmpeg",
     ];
-    NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *path in candidates) {
+        if ([fm isExecutableFileAtPath:path]) return path;
+    }
+
+    // Anything else on PATH (Nix profiles, ~/bin, ...).
+    const char *pathEnv = getenv("PATH");
+    if (!pathEnv) return nil;
+    NSString *searchPath = [fm stringWithFileSystemRepresentation:pathEnv length:strlen(pathEnv)];
+    for (NSString *dir in [searchPath componentsSeparatedByString:@":"]) {
+        if ([dir length] == 0) continue;
+        NSString *path = [dir stringByAppendingPathComponent:@"ffmpeg"];
         if ([fm isExecutableFileAtPath:path]) return path;
     }
     return nil;
