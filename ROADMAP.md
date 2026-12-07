@@ -958,6 +958,7 @@ These are stretch goals informed by competitive analysis. They are not in the cr
 - M13.4: Latency target: first word within 1 second of speech onset
 - M13.5: Silence detection for auto-segmentation (VAD-based)
 - M13.6: CLI mode: `metalwhisper --stream` (microphone → live stdout)
+- M13.7: Server streams: `metalwhisper serve` `/v1/audio/streams` sessions take PCM16 from a remote client (e.g. a browser) and answer with committed + partial text. VAD-segmented re-decoding per utterance rather than M13.2's sliding window. Implemented in cli/serve/MWStreamSession + cli/mw_serve.mm; segmenting logic tested in tests/test_serve_stream.cpp (56 Tier 1 tests). **Not yet run on a Mac or measured for latency.**
 
 **Tests:**
 - [ ] `e2e_stream_mic_basic`: 10s microphone capture → text output

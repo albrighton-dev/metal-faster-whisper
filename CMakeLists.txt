@@ -113,6 +113,7 @@ add_executable(mw_cli
     cli/mw_cli_common.mm
     cli/mw_serve.mm
     cli/serve/MWServeHTTP.cpp
+    cli/serve/MWStreamSession.cpp
 )
 target_link_libraries(mw_cli
     PRIVATE
@@ -161,6 +162,9 @@ endforeach()
 if(MW_BUILD_TESTS)
     add_executable(test_serve_http tests/test_serve_http.cpp cli/serve/MWServeHTTP.cpp)
     target_include_directories(test_serve_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/serve)
+    add_executable(test_serve_stream
+        tests/test_serve_stream.cpp cli/serve/MWStreamSession.cpp cli/serve/MWServeHTTP.cpp)
+    target_include_directories(test_serve_stream PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/serve)
 endif()
 
 # ── Install rules ────────────────────────────────────────────────────────────

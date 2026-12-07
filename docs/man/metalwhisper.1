@@ -128,7 +128,19 @@ keeps one model loaded and answers OpenAI-compatible
 requests: a multipart form with the audio in \fBfile\fR, and optional
 \fBprompt\fR, \fBlanguage\fR and \fBresponse_format\fR (\fBjson\fR or \fBtext\fR).
 .B GET /health
-answers once the model is loaded. Requests are served one at a time.
+answers once the model is loaded.
+.PP
+Live transcription:
+.B POST /v1/audio/streams
+opens a stream; POST 16 kHz mono signed 16-bit little-endian PCM to
+.BI /v1/audio/streams/ id /audio
+as it is recorded, and each answer carries the text so far
+(\fBcommitted\fR, which won't change, and \fBpartial\fR).
+.BI /v1/audio/streams/ id /end
+returns the final text; DELETE on
+.BI /v1/audio/streams/ id
+cancels. Pauses are found with Silero VAD (or by loudness without its model).
+Requests are served concurrently; transcriptions run one at a time.
 .TP
 .BR \-\-listen " " \fIaddr\fR
 A Unix socket path (created mode 0600), \fIhost\fR:\fIport\fR, or a port on

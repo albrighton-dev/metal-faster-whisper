@@ -121,7 +121,41 @@ Errors use OpenAI's shape, `{"error": {"message": ...}}`. `GET /health`
 answers once the model has loaded. The model loads before the server starts
 listening.
 
-Requests are served one at a time. The default beam size is 1 (greedy) for
+#### Live transcription
+
+For text while someone is still talking, open a stream and send raw audio as
+it's recorded. Each answer carries the text so far: `committed` text won't
+change, `partial` is a guess at the utterance still being spoken.
+
+```bash
+S=~/.whisper/stt.sock
+id=$(curl -s --unix-socket $S -X POST localhost/v1/audio/streams | jq -r .id)
+# 16 kHz mono signed 16-bit little-endian PCM, in pieces of any size:
+curl -s --unix-socket $S --data-binary @piece.pcm localhost/v1/audio/streams/$id/audio
+# {"id":"…","text":"Open the file","committed":"","partial":"Open the file","seconds":1.6,"done":false}
+curl -s --unix-socket $S -X POST localhost/v1/audio/streams/$id/end
+# {"id":"…","text":"Open the file tree.","committed":"Open the file tree.","partial":"","seconds":2.4,"done":true}
+```
+
+| Request | |
+|---|---|
+| `POST /v1/audio/streams` | Opens a stream (`201`). Optional multipart form with `prompt` and `language`. |
+| `POST /v1/audio/streams/<id>/audio` | Appends PCM16 audio and answers with the current text. |
+| `GET /v1/audio/streams/<id>` | The current text. |
+| `POST /v1/audio/streams/<id>/end` | Transcribes what's left and answers with the final text (`"done": true`). |
+| `DELETE /v1/audio/streams/<id>` | Cancels the stream. |
+
+The server keeps only the current utterance's audio. After every 0.8 s of new
+audio it re-transcribes that utterance as the partial. When Silero VAD hears
+a 0.7 s pause it transcribes the utterance once more, commits the text and
+starts the next utterance with the committed text as prompt context. An
+utterance that runs past 20 s is cut at its last short silence. So the work
+per step stays bounded however long the stream runs. Without the Silero model
+(see `--vad-model`), pauses are found by loudness. Up to 4 streams can be
+open; one untouched for 2 minutes is dropped. `GET /health` reports
+`"streaming": true` and which VAD is in use.
+
+Requests are served concurrently, but transcriptions run one at a time. The default beam size is 1 (greedy) for
 the lowest latency on short recordings; pass `--beam-size` to change it.
 Other options: `--compute-type`, `--hotwords`, `--vad-filter`, `--verbose`
 (logs each request), `--help`. WAV, M4A, MP3, FLAC and CAF decode natively.
@@ -456,6 +490,7 @@ cli/
   mw_cli_common.h/.mm     Helpers shared by the CLI and `serve`
   mw_serve.h/.mm          `metalwhisper serve`: sockets, requests, transcription
   serve/MWServeHTTP.*     HTTP/1.1 and multipart parsing (plain C++)
+  serve/MWStreamSession.* Live transcription sessions and pause segmenting (plain C++)
 tests/
   test_m*.mm              Test suites (~134 tests)
 flake.nix, nix/           Nix flake (blueprint): package, devshell, checks

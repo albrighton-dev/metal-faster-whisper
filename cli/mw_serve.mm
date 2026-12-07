@@ -6,20 +6,32 @@
 // shape as OpenAI's API, whisper.cpp's whisper-server and speaches. It listens
 // on a Unix socket (to forward over SSH with `ssh -R`) or a TCP port.
 //
-// Requests are served one at a time on a serial queue: MWTranscriber is not
-// safe for concurrent transcriptions (see MWTranscriber.h, Fix H2), and a
-// dictation client sends one recording at a time anyway.
+// Live transcription: /v1/audio/streams sessions take 16 kHz PCM16 audio in
+// pieces and answer with committed + partial text (serve/MWStreamSession.hpp
+// has the protocol and the segmenting rules).
 //
-// HTTP and multipart parsing live in serve/MWServeHTTP.cpp (plain C++, tested
-// by tests/test_serve_http.cpp).
+// Queues:
+//   - each connection is served on a concurrent queue (at most
+//     kMaxConnections at once), so a stream's audio keeps flowing while a
+//     transcription runs;
+//   - gModelQueue (serial) runs every transcription and VAD call:
+//     MWTranscriber is not safe for concurrent transcriptions (see
+//     MWTranscriber.h, Fix H2);
+//   - gStateQueue (serial) owns the stream sessions. The model queue may
+//     dispatch_sync onto it; it never waits on the model queue.
+//
+// HTTP and multipart parsing live in serve/MWServeHTTP.cpp, stream sessions
+// in serve/MWStreamSession.cpp (plain C++, tested by tests/test_serve_*.cpp).
 
 #import <Foundation/Foundation.h>
 #import "MWTranscriber.h"
 #import "MWAudioDecoder.h"
+#import "MWVoiceActivityDetector.h"
 #import "mw_cli_common.h"
 #import "mw_serve.h"
 
 #include "serve/MWServeHTTP.hpp"
+#include "serve/MWStreamSession.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -29,11 +41,14 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <map>
+#include <memory>
 #include <netdb.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -69,6 +84,21 @@ constexpr mode_t kSocketMode = 0600;
 /// Mode for a socket's parent directory that we create.
 constexpr mode_t kSocketDirMode = 0700;
 
+/// Connections served at once. More wait in the listen backlog.
+constexpr long kMaxConnections = 16;
+
+/// Live transcription sessions open at once; more get 429.
+constexpr size_t kMaxStreams = 4;
+
+/// A stream nobody has touched for this long is dropped (client vanished).
+constexpr double kStreamIdleSeconds = 120;
+
+/// How often idle streams are swept.
+constexpr int64_t kStreamSweepSeconds = 30;
+
+/// Random bytes in a stream id (printed as 32 hex characters).
+constexpr size_t kStreamIdBytes = 16;
+
 struct ServeOptions {
     std::string model;
     std::string listen = kDefaultListen;
@@ -82,9 +112,10 @@ struct ServeOptions {
 };
 
 /// What the request handlers need. Set up once in MWRunServe, then only
-/// read, on the serial request queue.
+/// read. The transcriber and VAD are used only on gModelQueue.
 struct ServerState {
     MWTranscriber *transcriber = nil;      // retained
+    MWVoiceActivityDetector *vad = nil;    // retained; nil: energy fallback
     NSDictionary *baseOptions = nil;       // retained
     std::string modelName;
     std::string defaultLanguage;
@@ -93,6 +124,12 @@ struct ServerState {
 };
 
 ServerState gState;
+
+dispatch_queue_t gModelQueue = nullptr;
+dispatch_queue_t gStateQueue = nullptr;
+
+/// Open stream sessions by id. Only touched on gStateQueue.
+std::map<std::string, std::shared_ptr<StreamSession>> gStreams;
 
 /// The socket path, as a C string the signal handler can use.
 char gSocketPathForSignal[sizeof(((struct sockaddr_un *)nullptr)->sun_path)] = {0};
@@ -104,6 +141,11 @@ void printServeUsage(FILE *out) {
         "Serves POST /v1/audio/transcriptions (OpenAI-compatible: a multipart form\n"
         "with `file`, optional `prompt`, `language`, `response_format` json|text)\n"
         "with the model kept loaded. GET /health answers when it is ready.\n"
+        "\n"
+        "Live transcription: POST /v1/audio/streams opens a session; POST 16 kHz\n"
+        "mono PCM16 (little-endian) to /v1/audio/streams/<id>/audio as you record\n"
+        "and each answer carries {text, committed, partial}; POST .../end returns\n"
+        "the final text. Pauses are found with Silero VAD when its model is found.\n"
         "\n"
         "Options:\n"
         "  --model <path|alias>     Model path, alias, or HF repo ID (required)\n"
@@ -364,6 +406,63 @@ NSData *decodeUpload(const FormPart &file, std::string &errorMessage) {
     return samples;
 }
 
+/// Transcribes 16 kHz mono float32 `samples`. Call only on gModelQueue.
+/// Returns "" and sets `text` on success, or an error message.
+std::string decodeText(NSData *samples, const std::string &language, const std::string &prompt,
+                       bool useVadFilter, std::string &text) {
+    NSMutableDictionary *options = [gState.baseOptions mutableCopy];
+    if (!prompt.empty()) options[@"initialPrompt"] = ns(prompt);
+    // Stream steps are already cut at pauses; don't run the VAD filter again.
+    if (!useVadFilter) [options removeObjectForKey:@"vadModelPath"];
+
+    NSError *err = nil;
+    NSArray<MWTranscriptionSegment *> *segments = nil;
+    std::string failure;
+    @try {
+        segments = [gState.transcriber transcribeAudio:samples
+                                              language:language.empty() ? nil : ns(language)
+                                                  task:@"transcribe"
+                                               options:options
+                                        segmentHandler:nil
+                                                  info:nullptr
+                                                 error:&err];
+    } @catch (NSException *e) {
+        failure = "Transcription failed: " + str([e reason]);
+    } @finally {
+        // Also runs when a C++ exception passes through (unified exception
+        // model on 64-bit); callers catch those.
+        [options release];
+    }
+    if (!failure.empty()) return failure;
+    if (!segments) return "Transcription failed: " + str([err localizedDescription]);
+
+    std::string joined;
+    for (MWTranscriptionSegment *seg in segments) {
+        joined += str(seg.text);
+        joined += ' ';
+    }
+    text = tidyTranscript(joined);
+    return "";
+}
+
+/// Runs `work` on gModelQueue and waits, turning a C++ exception into an
+/// error message instead of letting it cross GCD.
+std::string onModelQueue(std::string (^work)(void)) {
+    __block std::string failure;
+    dispatch_sync(gModelQueue, ^{
+        @autoreleasepool {
+            try {
+                failure = work();
+            } catch (const std::exception &e) {
+                failure = std::string("Internal error: ") + e.what();
+            } catch (...) {
+                failure = "Internal error";
+            }
+        }
+    });
+    return failure;
+}
+
 /// Answers POST /v1/audio/transcriptions.
 std::string transcribe(const RequestHead &head, const std::string &body) {
     auto ct = head.headers.find("content-type");
@@ -395,49 +494,259 @@ std::string transcribe(const RequestHead &head, const std::string &body) {
     if (!samples) return errorResponse(415, decodeError);
     if (samples.length < sizeof(float)) return errorResponse(422, "The recording has no audio samples");
 
-    NSMutableDictionary *options = [gState.baseOptions mutableCopy];
-    if (const FormPart *prompt = findPart(parts, "prompt")) {
-        std::string p = truncateUtf8(prompt->body, kMaxPromptBytes);
-        if (!p.empty()) options[@"initialPrompt"] = ns(p);
-    }
+    std::string prompt;
+    if (const FormPart *p = findPart(parts, "prompt")) prompt = truncateUtf8(p->body, kMaxPromptBytes);
 
-    NSError *err = nil;
-    NSArray<MWTranscriptionSegment *> *segments = nil;
-    std::string failure;
-    @try {
-        segments = [gState.transcriber transcribeAudio:samples
-                                              language:language.empty() ? nil : ns(language)
-                                                  task:@"transcribe"
-                                               options:options
-                                        segmentHandler:nil
-                                                  info:nullptr
-                                                 error:&err];
-    } @catch (NSException *e) {
-        failure = "Transcription failed: " + str([e reason]);
-    } @finally {
-        // Also runs when a C++ exception passes through (unified exception
-        // model on 64-bit); serveConnection catches those.
-        [options release];
-    }
+    __block std::string text;
+    std::string failure = onModelQueue(^std::string {
+        return decodeText(samples, language, prompt, true, text);
+    });
     if (!failure.empty()) return errorResponse(500, failure);
-    if (!segments) return errorResponse(500, "Transcription failed: " + str([err localizedDescription]));
-
-    std::string text;
-    for (MWTranscriptionSegment *seg in segments) {
-        text += str(seg.text);
-        text += ' ';
-    }
-    text = tidyTranscript(text);
     if (format == "text") return httpResponse(200, "text/plain; charset=utf-8", text);
     return httpResponse(200, "application/json", "{\"text\":" + jsonString(text) + "}");
+}
+
+// ── Live transcription streams ─────────────────────────────────────────────
+
+double monotonicSeconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+std::string newStreamId() {
+    unsigned char bytes[kStreamIdBytes];
+    arc4random_buf(bytes, sizeof bytes);
+    static const char kHex[] = "0123456789abcdef";
+    std::string id;
+    for (unsigned char b : bytes) {
+        id += kHex[b >> 4];
+        id += kHex[b & 0xf];
+    }
+    return id;
+}
+
+/// Per-window speech probabilities: Silero if loaded, else the energy
+/// fallback. Call only on gModelQueue.
+std::vector<float> speechProbabilities(const std::vector<float> &audio) {
+    if (gState.vad && !audio.empty()) {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)audio.data()
+                                            length:audio.size() * sizeof(float)
+                                      freeWhenDone:NO];
+        NSError *err = nil;
+        NSArray<NSNumber *> *probs = [gState.vad speechProbabilities:data error:&err];
+        if (probs) {
+            std::vector<float> out;
+            out.reserve([probs count]);
+            for (NSNumber *n in probs) out.push_back([n floatValue]);
+            return out;
+        }
+        if (gState.verbose) {
+            fprintf(stderr, "VAD failed (%s); using the energy fallback\n",
+                    [[err localizedDescription] UTF8String]);
+        }
+    }
+    return energySpeechProbabilities(audio.data(), audio.size());
+}
+
+void scheduleStep(std::shared_ptr<StreamSession> session);
+
+/// One step for `session`: plan on a snapshot of its audio, transcribe if the
+/// plan says so, apply. Call only on gModelQueue. `final` commits everything.
+std::string runStep(const std::shared_ptr<StreamSession> &session, bool final) {
+    __block std::vector<float> audio;
+    __block std::string language;
+    __block std::string prompt;
+    dispatch_sync(gStateQueue, ^{
+        audio = session->audio();
+        session->markStepped(audio.size());
+        language = session->language();
+        prompt = session->decodePrompt();
+    });
+
+    StepPlan plan = planStep(speechProbabilities(audio), audio.size(), final);
+    std::string text;
+    std::string failure;
+    if (plan.kind == StepKind::Partial || plan.kind == StepKind::Commit) {
+        NSData *slice = [NSData dataWithBytesNoCopy:(void *)(audio.data() + plan.begin)
+                                             length:(plan.end - plan.begin) * sizeof(float)
+                                       freeWhenDone:NO];
+        failure = decodeText(slice, language, prompt, false, text);
+        // A failed partial just keeps the old one; a failed commit still
+        // drops its audio so the stream doesn't retry it forever.
+        if (!failure.empty() && plan.kind == StepKind::Partial) plan.kind = StepKind::Idle;
+    }
+
+    __block StepPlan applied = plan;
+    __block std::string appliedText = text;
+    dispatch_sync(gStateQueue, ^{
+        session->apply(applied, appliedText);
+        session->busy = false;
+        if (!final) scheduleStep(session);
+    });
+    return failure;
+}
+
+/// Queues a step if enough new audio arrived and none is queued. Call only
+/// on gStateQueue.
+void scheduleStep(std::shared_ptr<StreamSession> session) {
+    if (session->busy || session->ending || !session->wantsStep()) return;
+    session->busy = true;
+    dispatch_async(gModelQueue, ^{
+        @autoreleasepool {
+            try {
+                std::string failure = runStep(session, false);
+                if (!failure.empty() && gState.verbose) fprintf(stderr, "stream step: %s\n", failure.c_str());
+            } catch (...) {
+                dispatch_sync(gStateQueue, ^{ session->busy = false; });
+                if (gState.verbose) fprintf(stderr, "stream step: internal error\n");
+            }
+        }
+    });
+}
+
+/// Looks up a stream on gStateQueue and runs `body` there with it (nullptr
+/// if there is none). Returns body's response.
+std::string withStream(const std::string &id,
+                       std::string (^body)(const std::shared_ptr<StreamSession> &)) {
+    __block std::string response;
+    dispatch_sync(gStateQueue, ^{
+        auto it = gStreams.find(id);
+        std::shared_ptr<StreamSession> session = it == gStreams.end() ? nullptr : it->second;
+        if (session) session->lastSeen = monotonicSeconds();
+        response = body(session);
+    });
+    return response;
+}
+
+std::string openStream(const RequestHead &head, const std::string &body) {
+    std::string language = gState.defaultLanguage;
+    std::string prompt;
+    if (!body.empty()) {
+        auto ct = head.headers.find("content-type");
+        std::string boundary = multipartBoundary(ct == head.headers.end() ? "" : ct->second);
+        if (boundary.empty()) return errorResponse(415, "Expected an empty or multipart/form-data body");
+        std::vector<FormPart> parts;
+        if (!parseMultipart(body, boundary, parts)) return errorResponse(400, "Malformed multipart body");
+        if (const FormPart *lang = findPart(parts, "language")) {
+            if (!lang->body.empty()) {
+                if (!isLanguageCode(lang->body)) return errorResponse(400, "language must be a code such as en");
+                language = lang->body;
+            }
+        }
+        if (const FormPart *p = findPart(parts, "prompt")) prompt = p->body;
+    }
+
+    __block std::string response;
+    dispatch_sync(gStateQueue, ^{
+        if (gStreams.size() >= kMaxStreams) {
+            response = errorResponse(429, "Too many live transcriptions open");
+            return;
+        }
+        std::string id = newStreamId();
+        auto session = std::make_shared<StreamSession>(language, prompt);
+        session->lastSeen = monotonicSeconds();
+        gStreams[id] = session;
+        response = httpResponse(201, "application/json", session->stateJson(id, false));
+    });
+    return response;
+}
+
+std::string appendStream(const std::string &id, const std::string &body) {
+    return withStream(id, ^std::string(const std::shared_ptr<StreamSession> &session) {
+        if (!session) return errorResponse(404, "No such stream");
+        if (session->ending) return errorResponse(409, "The stream is ending");
+        if (!session->appendPcm16(body))
+            return errorResponse(429, "Transcription is falling behind; slow down or end the stream");
+        scheduleStep(session);
+        return httpResponse(200, "application/json", session->stateJson(id, false));
+    });
+}
+
+std::string endStream(const std::string &id) {
+    __block std::shared_ptr<StreamSession> session;
+    std::string refused = withStream(id, ^std::string(const std::shared_ptr<StreamSession> &found) {
+        if (!found) return errorResponse(404, "No such stream");
+        if (found->ending) return errorResponse(409, "The stream is already ending");
+        found->ending = true;
+        session = found;
+        return "";
+    });
+    if (!refused.empty()) return refused;
+
+    // Runs after any step already queued for this session.
+    std::string failure = onModelQueue(^std::string {
+        return runStep(session, true);
+    });
+
+    __block std::string state;
+    dispatch_sync(gStateQueue, ^{
+        gStreams.erase(id);
+        state = session->stateJson(id, true);
+    });
+    if (!failure.empty()) return errorResponse(500, failure);
+    return httpResponse(200, "application/json", state);
+}
+
+std::string streamRoute(StreamRoute route, const std::string &id, const RequestHead &head,
+                        const std::string &body) {
+    switch (route) {
+        case StreamRoute::Collection:
+            if (head.method != "POST") return errorResponse(405, "Use POST");
+            return openStream(head, body);
+        case StreamRoute::Audio:
+            if (head.method != "POST") return errorResponse(405, "Use POST");
+            return appendStream(id, body);
+        case StreamRoute::End:
+            if (head.method != "POST") return errorResponse(405, "Use POST");
+            return endStream(id);
+        case StreamRoute::Session:
+            if (head.method == "GET") {
+                return withStream(id, ^std::string(const std::shared_ptr<StreamSession> &session) {
+                    if (!session) return errorResponse(404, "No such stream");
+                    return httpResponse(200, "application/json", session->stateJson(id, false));
+                });
+            }
+            if (head.method == "DELETE") {
+                return withStream(id, ^std::string(const std::shared_ptr<StreamSession> &session) {
+                    if (!session) return errorResponse(404, "No such stream");
+                    session->ending = true;  // a queued step finishes on its own copy
+                    gStreams.erase(id);
+                    return httpResponse(200, "application/json", "{\"deleted\":true}");
+                });
+            }
+            return errorResponse(405, "Use GET or DELETE");
+        case StreamRoute::None:
+            break;
+    }
+    return errorResponse(404, "Not found");
+}
+
+/// Drops streams whose client stopped talking to us. Runs on gStateQueue.
+void sweepIdleStreams() {
+    double now = monotonicSeconds();
+    for (auto it = gStreams.begin(); it != gStreams.end();) {
+        const auto &session = it->second;
+        if (!session->busy && !session->ending && now - session->lastSeen > kStreamIdleSeconds) {
+            if (gState.verbose) fprintf(stderr, "stream %s expired\n", it->first.c_str());
+            it = gStreams.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 std::string route(const RequestHead &head, const std::string &body) {
     if (head.path == "/" || head.path == "/health") {
         if (head.method != "GET") return errorResponse(405, "Use GET");
         return httpResponse(200, "application/json",
-                            "{\"status\":\"ok\",\"model\":" + jsonString(gState.modelName) + "}");
+                            "{\"status\":\"ok\",\"model\":" + jsonString(gState.modelName) +
+                                ",\"streaming\":true,\"sample_rate\":" + std::to_string(kStreamSampleRate) +
+                                ",\"vad\":" + jsonString(gState.vad ? "silero" : "energy") + "}");
     }
+    std::string streamId;
+    StreamRoute stream = parseStreamPath(head.path, streamId);
+    if (stream != StreamRoute::None) return streamRoute(stream, streamId, head, body);
     if (head.path == "/v1/audio/transcriptions") {
         if (head.method != "POST") return errorResponse(405, "Use POST");
         return transcribe(head, body);
@@ -506,7 +815,8 @@ int serveConnection(int fd, std::string &methodPath) {
     return atoi(response.c_str() + strlen("HTTP/1.1 "));
 }
 
-void acceptConnections(int listenFd) {
+void acceptConnections(int listenFd, dispatch_semaphore_t slots) {
+    dispatch_queue_t workers = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     while (true) {
         int fd = accept(listenFd, nullptr, nullptr);
         if (fd < 0) {
@@ -519,16 +829,22 @@ void acceptConnections(int listenFd) {
         if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
         setSocketTimeouts(fd);
 
-        @autoreleasepool {
-            NSDate *started = [NSDate date];
-            std::string methodPath = "-";
-            int status = serveConnection(fd, methodPath);
-            if (gState.verbose && status != 0) {
-                fprintf(stderr, "%s %d %.2fs\n", methodPath.c_str(), status,
-                        -[started timeIntervalSinceNow]);
+        // Wait for a free slot (the accept queue stalls; clients queue in
+        // the listen backlog), then serve the connection on a worker.
+        dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+        dispatch_async(workers, ^{
+            @autoreleasepool {
+                NSDate *started = [NSDate date];
+                std::string methodPath = "-";
+                int status = serveConnection(fd, methodPath);
+                if (gState.verbose && status != 0) {
+                    fprintf(stderr, "%s %d %.2fs\n", methodPath.c_str(), status,
+                            -[started timeIntervalSinceNow]);
+                }
             }
-        }
-        close(fd);
+            close(fd);
+            dispatch_semaphore_signal(slots);
+        });
     }
 }
 
@@ -550,15 +866,15 @@ int MWRunServe(int argc, const char *argv[]) {
         return 1;
     }
 
-    if (opts.vadFilter && opts.vadModelPath.empty()) {
+    // Live streams use the VAD to find pauses whether or not --vad-filter is on.
+    if (opts.vadModelPath.empty()) {
         NSString *found = MWCLIFindVadModel();
-        if (found) {
-            opts.vadModelPath = str(found);
-        } else {
-            fprintf(stderr, "Warning: --vad-filter specified but silero_vad_v6.onnx not found; "
-                            "VAD is off.\n");
-            opts.vadFilter = false;
-        }
+        if (found) opts.vadModelPath = str(found);
+    }
+    if (opts.vadFilter && opts.vadModelPath.empty()) {
+        fprintf(stderr, "Warning: --vad-filter specified but silero_vad_v6.onnx not found; "
+                        "VAD is off.\n");
+        opts.vadFilter = false;
     }
 
     // Load the model before listening, so the socket exists only once
@@ -578,6 +894,19 @@ int MWRunServe(int argc, const char *argv[]) {
         return 1;
     }
 
+    MWVoiceActivityDetector *vad = nil;
+    if (!opts.vadModelPath.empty()) {
+        NSError *vadError = nil;
+        vad = [[MWVoiceActivityDetector alloc] initWithModelPath:ns(opts.vadModelPath) error:&vadError];
+        if (!vad) {
+            fprintf(stderr, "Warning: Couldn't load the VAD model (%s); live streams find pauses "
+                            "by loudness instead.\n", [[vadError localizedDescription] UTF8String]);
+        }
+    } else {
+        fprintf(stderr, "Note: silero_vad_v6.onnx not found; live streams find pauses by loudness. "
+                        "Pass --vad-model to use Silero VAD.\n");
+    }
+
     NSMutableDictionary *base = [[NSMutableDictionary alloc] init];
     base[@"beamSize"] = @(opts.beamSize);
     // One short recording per request: nothing earlier to condition on.
@@ -586,6 +915,7 @@ int MWRunServe(int argc, const char *argv[]) {
     if (opts.vadFilter) base[@"vadModelPath"] = ns(opts.vadModelPath);
 
     gState.transcriber = transcriber;  // owns the +1 from alloc
+    gState.vad = vad;                  // owns the +1 from alloc (or nil)
     gState.baseOptions = base;         // owns the +1 from alloc
     gState.modelName = opts.model;
     gState.defaultLanguage = opts.language;
@@ -594,8 +924,10 @@ int MWRunServe(int argc, const char *argv[]) {
     int listenFd = address.isUnix ? listenUnix(address.path) : listenTCP(address.host, address.port);
     if (listenFd < 0) {
         [transcriber release];
+        [vad release];
         [base release];
         gState.transcriber = nil;
+        gState.vad = nil;
         gState.baseOptions = nil;
         return 1;
     }
@@ -613,11 +945,23 @@ int MWRunServe(int argc, const char *argv[]) {
     signal(SIGTERM, removeSocketAndExit);
     signal(SIGHUP, removeSocketAndExit);
 
-    dispatch_queue_t queue = dispatch_queue_create("mw.serve.requests", DISPATCH_QUEUE_SERIAL);
+    gModelQueue = dispatch_queue_create("mw.serve.model", DISPATCH_QUEUE_SERIAL);
+    gStateQueue = dispatch_queue_create("mw.serve.streams", DISPATCH_QUEUE_SERIAL);
+
+    dispatch_source_t sweep = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gStateQueue);
+    dispatch_source_set_timer(sweep, dispatch_time(DISPATCH_TIME_NOW, kStreamSweepSeconds * NSEC_PER_SEC),
+                              kStreamSweepSeconds * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(sweep, ^{
+        sweepIdleStreams();
+    });
+    dispatch_resume(sweep);
+
+    dispatch_semaphore_t slots = dispatch_semaphore_create(kMaxConnections);
+    dispatch_queue_t acceptQueue = dispatch_queue_create("mw.serve.accept", DISPATCH_QUEUE_SERIAL);
     dispatch_source_t source =
-        dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)listenFd, 0, queue);
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)listenFd, 0, acceptQueue);
     dispatch_source_set_event_handler(source, ^{
-        acceptConnections(listenFd);
+        acceptConnections(listenFd, slots);
     });
     dispatch_resume(source);
 
