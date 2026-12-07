@@ -14,6 +14,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
+include(GNUInstallDirs)
+
+# ── Options ──────────────────────────────────────────────────────────────────
+# Packagers that provide CTranslate2 and ONNX Runtime themselves (e.g. the Nix
+# flake) turn bundling off: the dylibs stay where they are and are found via
+# rpath / install name instead of being copied next to libMetalWhisper.
+option(MW_BUNDLE_DEPENDENCIES "Copy the CTranslate2 and ONNX Runtime dylibs into the install prefix" ON)
+option(MW_BUILD_TESTS "Build (and install) the test executables" ON)
+set(MW_VAD_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/models/silero_vad_v6.onnx"
+    CACHE FILEPATH "Silero VAD model installed to share/metalwhisper/models (skipped if missing)")
+
 # ── Find CTranslate2 ────────────────────────────────────────────────────────
 # Default: look in third_party/ctranslate2-mps (from scripts/setup_dependencies.sh).
 # Fallback: sibling CTranslate2/build/install (local build).
@@ -30,7 +41,9 @@ list(APPEND CMAKE_PREFIX_PATH "${CT2_INSTALL_PREFIX}")
 find_package(ctranslate2 REQUIRED)
 
 # ── Find ONNX Runtime ──────────────────────────────────────────────────────
-set(ONNXRUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime-osx-arm64-1.21.0")
+# Expects <dir>/include/onnxruntime_cxx_api.h and <dir>/lib/libonnxruntime.dylib.
+set(ONNXRUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime-osx-arm64-1.21.0"
+    CACHE PATH "Path to an ONNX Runtime prefix")
 find_library(ONNXRUNTIME_LIB onnxruntime PATHS "${ONNXRUNTIME_DIR}/lib" NO_DEFAULT_PATH)
 
 # ── Apple frameworks ─────────────────────────────────────────────────────────
@@ -70,6 +83,16 @@ target_link_libraries(MetalWhisper
 # Disable ARC for all Obj-C++ sources (architecture decision #5)
 target_compile_options(MetalWhisper PRIVATE -fno-objc-arc)
 
+set(MW_LIB_INSTALL_RPATH "@loader_path;@loader_path/../lib")
+set(MW_EXE_INSTALL_RPATH "@loader_path/../lib")
+if(NOT MW_BUNDLE_DEPENDENCIES)
+    # CTranslate2's install name is @rpath/..., so point at where it lives.
+    # Executables need it too: CTranslate2 is a PUBLIC dependency of
+    # MetalWhisper, so they link (and load) it directly.
+    list(APPEND MW_LIB_INSTALL_RPATH "${CT2_INSTALL_PREFIX}/lib")
+    list(APPEND MW_EXE_INSTALL_RPATH "${CT2_INSTALL_PREFIX}/lib")
+endif()
+
 # Set library version and install name
 set_target_properties(MetalWhisper PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -77,7 +100,7 @@ set_target_properties(MetalWhisper PROPERTIES
     # macOS install name for the dylib
     INSTALL_NAME_DIR "@rpath"
     BUILD_WITH_INSTALL_RPATH OFF
-    INSTALL_RPATH "@loader_path;@loader_path/../lib"
+    INSTALL_RPATH "${MW_LIB_INSTALL_RPATH}"
     BUILD_RPATH "${CMAKE_BINARY_DIR};${CT2_INSTALL_PREFIX}/lib;${ONNXRUNTIME_DIR}/lib"
     MACOSX_RPATH ON
 )
@@ -85,7 +108,13 @@ set_target_properties(MetalWhisper PROPERTIES
 # ── CLI tool ─────────────────────────────────────────────────────────────────
 # Target name mw_cli avoids case-insensitive collision with MetalWhisper on macOS.
 # OUTPUT_NAME produces the desired "metalwhisper" binary.
-add_executable(mw_cli cli/metalwhisper.mm)
+add_executable(mw_cli
+    cli/metalwhisper.mm
+    cli/mw_cli_common.mm
+    cli/mw_serve.mm
+    cli/serve/MWServeHTTP.cpp
+    cli/serve/MWStreamSession.cpp
+)
 target_link_libraries(mw_cli
     PRIVATE
         MetalWhisper
@@ -93,17 +122,21 @@ target_link_libraries(mw_cli
         ${AVFOUNDATION_FRAMEWORK}
         ${COREMEDIA_FRAMEWORK}
 )
-target_compile_options(mw_cli PRIVATE -fno-objc-arc)
+target_compile_options(mw_cli PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc>)
 set_target_properties(mw_cli PROPERTIES
     OUTPUT_NAME metalwhisper
-    INSTALL_RPATH "@loader_path/../lib"
+    INSTALL_RPATH "${MW_EXE_INSTALL_RPATH}"
     BUILD_RPATH "${CMAKE_BINARY_DIR};${CT2_INSTALL_PREFIX}/lib;${ONNXRUNTIME_DIR}/lib"
     MACOSX_RPATH ON
 )
 install(TARGETS mw_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # ── Test executables ─────────────────────────────────────────────────────────
-file(GLOB MW_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.mm")
+if(MW_BUILD_TESTS)
+    file(GLOB MW_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.mm")
+else()
+    set(MW_TESTS "")
+endif()
 
 foreach(test_source ${MW_TESTS})
     get_filename_component(test_name ${test_source} NAME_WE)
@@ -119,14 +152,22 @@ foreach(test_source ${MW_TESTS})
     target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_options(${test_name} PRIVATE -fno-objc-arc)
     set_target_properties(${test_name} PROPERTIES
-        INSTALL_RPATH "@loader_path/../lib"
+        INSTALL_RPATH "${MW_EXE_INSTALL_RPATH}"
         BUILD_RPATH "${CMAKE_BINARY_DIR};${CT2_INSTALL_PREFIX}/lib;${ONNXRUNTIME_DIR}/lib"
         MACOSX_RPATH ON
     )
 endforeach()
 
+# Plain C++ tests for `metalwhisper serve`'s HTTP parsing (no model, no GPU).
+if(MW_BUILD_TESTS)
+    add_executable(test_serve_http tests/test_serve_http.cpp cli/serve/MWServeHTTP.cpp)
+    target_include_directories(test_serve_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/serve)
+    add_executable(test_serve_stream
+        tests/test_serve_stream.cpp cli/serve/MWStreamSession.cpp cli/serve/MWServeHTTP.cpp)
+    target_include_directories(test_serve_stream PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/serve)
+endif()
+
 # ── Install rules ────────────────────────────────────────────────────────────
-include(GNUInstallDirs)
 
 install(TARGETS MetalWhisper
     EXPORT MetalWhisperTargets
@@ -150,18 +191,28 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/MetalWhisper
 )
 
-# Install CTranslate2 dylib alongside MetalWhisper so the install is self-contained.
-# Resolves symlinks to find the real file, then installs versioned + unversioned links.
-file(GLOB CT2_DYLIBS "${CT2_INSTALL_PREFIX}/lib/libctranslate2*.dylib")
-install(FILES ${CT2_DYLIBS}
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}
-)
+if(MW_BUNDLE_DEPENDENCIES)
+    # Install CTranslate2 dylib alongside MetalWhisper so the install is self-contained.
+    # Resolves symlinks to find the real file, then installs versioned + unversioned links.
+    file(GLOB CT2_DYLIBS "${CT2_INSTALL_PREFIX}/lib/libctranslate2*.dylib")
+    install(FILES ${CT2_DYLIBS}
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
 
-# Install ONNX Runtime dylib alongside MetalWhisper.
-file(GLOB ORT_DYLIBS "${ONNXRUNTIME_DIR}/lib/libonnxruntime*.dylib")
-install(FILES ${ORT_DYLIBS}
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}
-)
+    # Install ONNX Runtime dylib alongside MetalWhisper.
+    file(GLOB ORT_DYLIBS "${ONNXRUNTIME_DIR}/lib/libonnxruntime*.dylib")
+    install(FILES ${ORT_DYLIBS}
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
+
+# Silero VAD model, found by `metalwhisper --vad` beside the binary.
+if(EXISTS "${MW_VAD_MODEL}")
+    install(FILES "${MW_VAD_MODEL}"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/metalwhisper/models
+        RENAME silero_vad_v6.onnx
+    )
+endif()
 
 # Install test binaries
 foreach(test_source ${MW_TESTS})

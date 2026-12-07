@@ -8,6 +8,8 @@
 #import "MWVoiceActivityDetector.h"
 #import "MWModelManager.h"
 #import "MWConstants.h"
+#import "mw_cli_common.h"
+#import "mw_serve.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +359,8 @@ static NSString *formatJSON(NSArray<MWTranscriptionSegment *> *segments,
 static void printUsage(void) {
     fprintf(stdout,
         "Usage: metalwhisper [OPTIONS] <input_file> [input_file2 ...]\n"
+        "       metalwhisper serve --model <path|alias> [--listen <socket|port>] ...\n"
+        "                            (OpenAI-compatible HTTP server; serve --help)\n"
         "\n"
         "Options:\n"
         "  --model <path|alias>          Model path, alias, or HF repo ID (required)\n"
@@ -419,22 +423,6 @@ static NSArray<NSNumber *> *parseTemperatures(const char *str) {
         [temps addObject:@(0.0f)];
     }
     return temps;
-}
-
-static MWComputeType parseComputeType(const char *str) {
-    NSString *s = [[NSString stringWithUTF8String:str] lowercaseString];
-    if ([s isEqualToString:@"float32"] || [s isEqualToString:@"f32"]) {
-        return MWComputeTypeFloat32;
-    } else if ([s isEqualToString:@"float16"] || [s isEqualToString:@"f16"]) {
-        return MWComputeTypeFloat16;
-    } else if ([s isEqualToString:@"int8"]) {
-        return MWComputeTypeInt8;
-    } else if ([s isEqualToString:@"int8_float16"] || [s isEqualToString:@"int8_f16"]) {
-        return MWComputeTypeInt8Float16;
-    } else if ([s isEqualToString:@"int8_float32"] || [s isEqualToString:@"int8_f32"]) {
-        return MWComputeTypeInt8Float32;
-    }
-    return MWComputeTypeDefault;
 }
 
 static OutputFormat parseOutputFormat(const char *str) {
@@ -501,7 +489,7 @@ static BOOL parseArgs(int argc, const char *argv[], CLIOptions *opts) {
             opts->outputDir = [NSString stringWithUTF8String:argv[i]];
         } else if (strcmp(arg, "--compute-type") == 0) {
             if (++i >= argc) { fprintf(stderr, "Error: --compute-type requires a value\n"); return NO; }
-            opts->computeType = parseComputeType(argv[i]);
+            opts->computeType = MWCLIParseComputeType(argv[i]);
         } else if (strcmp(arg, "--beam-size") == 0) {
             if (++i >= argc) { fprintf(stderr, "Error: --beam-size requires a value\n"); return NO; }
             {
@@ -621,6 +609,11 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
 
+        // `metalwhisper serve ...`: an HTTP transcription server (cli/mw_serve.mm).
+        if (strcmp(argv[1], "serve") == 0) {
+            return MWRunServe(argc - 1, argv + 1);
+        }
+
         CLIOptions opts;
         if (!parseArgs(argc, argv, &opts)) {
             return 1;
@@ -667,25 +660,7 @@ int main(int argc, const char *argv[]) {
 
         // VAD model path: auto-resolve from framework bundle or known locations
         if (opts.vadFilter && !opts.vadModelPath) {
-            // Try framework bundle first
-            NSBundle *fwBundle = [NSBundle bundleForClass:[MWTranscriber class]];
-            NSString *fwVadPath = [fwBundle pathForResource:@"silero_vad_v6" ofType:@"onnx"];
-            if (fwVadPath) {
-                opts.vadModelPath = fwVadPath;
-            } else {
-                // Try brew/manual install locations
-                NSArray *candidates = @[
-                    @"/opt/homebrew/opt/metalwhisper/share/metalwhisper/models/silero_vad_v6.onnx",
-                    @"/opt/homebrew/share/metalwhisper/models/silero_vad_v6.onnx",
-                    @"/usr/local/share/metalwhisper/models/silero_vad_v6.onnx",
-                ];
-                for (NSString *candidate in candidates) {
-                    if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-                        opts.vadModelPath = candidate;
-                        break;
-                    }
-                }
-            }
+            opts.vadModelPath = MWCLIFindVadModel();
             if (!opts.vadModelPath) {
                 fprintf(stderr, "Warning: --vad-filter specified but silero_vad_v6.onnx not found.\n");
                 fprintf(stderr, "  VAD will be disabled. Download from:\n");
@@ -723,38 +698,13 @@ int main(int argc, const char *argv[]) {
 
         // Resolve model path via MWModelManager (supports aliases, repo IDs, local paths)
         {
-            MWModelManager *mgr = [MWModelManager shared];
             NSError *resolveError = nil;
-            MWDownloadProgressBlock progressBlock = nil;
-            if (opts.verbose) {
-                progressBlock = ^(int64_t bytesDownloaded, int64_t totalBytes, NSString *fileName) {
-                    if (totalBytes > 0) {
-                        double pct = (double)bytesDownloaded / (double)totalBytes * 100.0;
-                        fprintf(stderr, "\rDownloading %s: %.1f%% (%.1f / %.1f MB)",
-                                [fileName UTF8String], pct,
-                                (double)bytesDownloaded / (1024.0 * 1024.0),
-                                (double)totalBytes / (1024.0 * 1024.0));
-                    } else {
-                        fprintf(stderr, "\rDownloading %s: %.1f MB",
-                                [fileName UTF8String],
-                                (double)bytesDownloaded / (1024.0 * 1024.0));
-                    }
-                };
-            }
-
-            NSString *resolvedPath = [mgr resolveModel:opts.modelPath
-                                              progress:progressBlock
-                                                 error:&resolveError];
+            NSString *resolvedPath = MWCLIResolveModel(opts.modelPath, opts.verbose, &resolveError);
             if (!resolvedPath) {
                 fprintf(stderr, "Error: %s\n",
                         [[resolveError localizedDescription] UTF8String]);
                 return 1;
             }
-
-            if (opts.verbose && ![resolvedPath isEqualToString:opts.modelPath]) {
-                fprintf(stderr, "\nModel resolved to: %s\n", [resolvedPath UTF8String]);
-            }
-
             opts.modelPath = resolvedPath;
         }
 

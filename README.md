@@ -94,6 +94,73 @@ ffmpeg -i video.mkv -ar 16000 -ac 1 -f wav - | metalwhisper --model turbo -
 metalwhisper *.mp3 --model turbo --output-format srt --output-dir ./output
 ```
 
+### HTTP server (OpenAI-compatible)
+
+`metalwhisper serve` keeps one model loaded and answers
+`POST /v1/audio/transcriptions`, the same request as OpenAI's API,
+whisper.cpp's `whisper-server` and speaches. That means any client written for
+those works with it, such as a dictation button.
+
+```bash
+# On a Unix socket (owner-only, mode 0600), e.g. to forward over SSH:
+metalwhisper serve --model turbo --listen ~/.whisper/stt.sock
+
+# Or on a port (default 127.0.0.1:8000):
+metalwhisper serve --model turbo --listen 8000
+
+curl --unix-socket ~/.whisper/stt.sock -F file=@clip.m4a -F prompt="FileTree, Tetra" \
+  localhost/v1/audio/transcriptions
+# {"text":"Open the file tree."}
+```
+
+The request is a multipart form. `file` holds the audio. It can also carry
+`prompt` (the initial prompt, for vocabulary), `language` (a code such as
+`en`; the default comes from `--language`, else auto-detect) and
+`response_format`, which is `json` (default, `{"text": ...}`) or `text`.
+Errors use OpenAI's shape, `{"error": {"message": ...}}`. `GET /health`
+answers once the model has loaded. The model loads before the server starts
+listening.
+
+#### Live transcription
+
+For text while someone is still talking, open a stream and send raw audio as
+it's recorded. Each answer carries the text so far: `committed` text won't
+change, `partial` is a guess at the utterance still being spoken.
+
+```bash
+S=~/.whisper/stt.sock
+id=$(curl -s --unix-socket $S -X POST localhost/v1/audio/streams | jq -r .id)
+# 16 kHz mono signed 16-bit little-endian PCM, in pieces of any size:
+curl -s --unix-socket $S --data-binary @piece.pcm localhost/v1/audio/streams/$id/audio
+# {"id":"…","text":"Open the file","committed":"","partial":"Open the file","seconds":1.6,"done":false}
+curl -s --unix-socket $S -X POST localhost/v1/audio/streams/$id/end
+# {"id":"…","text":"Open the file tree.","committed":"Open the file tree.","partial":"","seconds":2.4,"done":true}
+```
+
+| Request | |
+|---|---|
+| `POST /v1/audio/streams` | Opens a stream (`201`). Optional multipart form with `prompt` and `language`. |
+| `POST /v1/audio/streams/<id>/audio` | Appends PCM16 audio and answers with the current text. |
+| `GET /v1/audio/streams/<id>` | The current text. |
+| `POST /v1/audio/streams/<id>/end` | Transcribes what's left and answers with the final text (`"done": true`). |
+| `DELETE /v1/audio/streams/<id>` | Cancels the stream. |
+
+The server keeps only the current utterance's audio. After every 0.8 s of new
+audio it re-transcribes that utterance as the partial. When Silero VAD hears
+a 0.7 s pause it transcribes the utterance once more, commits the text and
+starts the next utterance with the committed text as prompt context. An
+utterance that runs past 20 s is cut at its last short silence. So the work
+per step stays bounded however long the stream runs. Without the Silero model
+(see `--vad-model`), pauses are found by loudness. Up to 4 streams can be
+open; one untouched for 2 minutes is dropped. `GET /health` reports
+`"streaming": true` and which VAD is in use.
+
+Requests are served concurrently, but transcriptions run one at a time. The default beam size is 1 (greedy) for
+the lowest latency on short recordings; pass `--beam-size` to change it.
+Other options: `--compute-type`, `--hotwords`, `--vad-filter`, `--verbose`
+(logs each request), `--help`. WAV, M4A, MP3, FLAC and CAF decode natively.
+WebM/Opus, which Chrome and Firefox record, needs `ffmpeg` on `PATH`.
+
 ### All CLI options
 
 ```
@@ -389,6 +456,21 @@ This produces:
 - `metalwhisper` -- CLI binary
 - `libMetalWhisper.dylib` -- framework library
 
+### Building with Nix
+
+The flake (built on [numtide/blueprint](https://github.com/numtide/blueprint), files under `nix/`) fetches the same CTranslate2 Metal dylib and headers as the setup script, ONNX Runtime from nixpkgs and the Silero VAD model, then builds with CMake:
+
+```bash
+nix build                     # ./result/bin/metalwhisper
+nix run . -- serve --model turbo --listen ~/.cache/metalwhisper/serve.sock
+nix profile install .         # put metalwhisper on PATH
+nix develop                   # cmake, ffmpeg and the dependencies, then:
+cmake -B build $METALWHISPER_CMAKE_FLAGS && cmake --build build -j
+nix flake check               # test_serve_http (runs on Linux too) + the package
+```
+
+The package is `aarch64-darwin` only. It wraps `metalwhisper` so the decoder uses nixpkgs' ffmpeg for formats AVFoundation can't read (webm); outside Nix, set `METALWHISPER_FFMPEG` to pick an ffmpeg, otherwise Homebrew/MacPorts paths and then `PATH` are searched. CMake options packagers can use: `-DMW_BUNDLE_DEPENDENCIES=OFF` (don't copy the CTranslate2/ONNX Runtime dylibs into the prefix), `-DMW_BUILD_TESTS=OFF`, `-DONNXRUNTIME_DIR=…`, `-DMW_VAD_MODEL=…` (installed to `share/metalwhisper/models`, where the CLI looks first).
+
 ## Project Structure
 
 ```
@@ -405,8 +487,13 @@ src/
   MWHelpers.h/.mm         Internal utilities
 cli/
   metalwhisper.mm         CLI entry point
+  mw_cli_common.h/.mm     Helpers shared by the CLI and `serve`
+  mw_serve.h/.mm          `metalwhisper serve`: sockets, requests, transcription
+  serve/MWServeHTTP.*     HTTP/1.1 and multipart parsing (plain C++)
+  serve/MWStreamSession.* Live transcription sessions and pause segmenting (plain C++)
 tests/
   test_m*.mm              Test suites (~134 tests)
+flake.nix, nix/           Nix flake (blueprint): package, devshell, checks
 ```
 
 ## Documentation
@@ -425,7 +512,6 @@ tests/
 - ANE (Apple Neural Engine) acceleration
 - Real-time microphone transcription
 - Speaker diarization
-- OpenAI-compatible API server
 
 ## License
 
