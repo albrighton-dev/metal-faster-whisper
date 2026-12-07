@@ -921,6 +921,24 @@ int MWRunServe(int argc, const char *argv[]) {
     gState.defaultLanguage = opts.language;
     gState.verbose = opts.verbose;
 
+    // The first transcription is much slower than the rest (Metal pipelines
+    // are built on first use). Pay that now, before listening, so the first
+    // dictation doesn't wait for it.
+    if (opts.verbose) fprintf(stderr, "Warming up the model...\n");
+    @autoreleasepool {
+        std::vector<float> silence(kStreamSampleRate, 0.0f);  // one second
+        NSData *warmup = [NSData dataWithBytesNoCopy:silence.data()
+                                              length:silence.size() * sizeof(float)
+                                        freeWhenDone:NO];
+        std::string ignored;
+        try {
+            std::string failure = decodeText(warmup, opts.language, "", false, ignored);
+            if (!failure.empty()) fprintf(stderr, "Warning: Warm-up failed: %s\n", failure.c_str());
+        } catch (const std::exception &e) {
+            fprintf(stderr, "Warning: Warm-up failed: %s\n", e.what());
+        }
+    }
+
     int listenFd = address.isUnix ? listenUnix(address.path) : listenTCP(address.host, address.port);
     if (listenFd < 0) {
         [transcriber release];

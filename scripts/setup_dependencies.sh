@@ -98,7 +98,9 @@ fi
 # ── Silero VAD model ───────────────────────────────────────────────────────
 
 VAD_MODEL="$PROJECT_DIR/models/silero_vad_v6.onnx"
-VAD_URL="https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+# faster-whisper's export (inputs input/h/c, outputs speech_probs/hn/cn), which
+# MWVoiceActivityDetector expects; upstream silero-vad's file uses input/state/sr.
+VAD_URL="https://raw.githubusercontent.com/SYSTRAN/faster-whisper/master/faster_whisper/assets/silero_vad_v6.onnx"
 
 if [ -f "$VAD_MODEL" ]; then
     echo "[VAD] Already installed at $VAD_MODEL"
