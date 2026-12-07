@@ -94,6 +94,39 @@ ffmpeg -i video.mkv -ar 16000 -ac 1 -f wav - | metalwhisper --model turbo -
 metalwhisper *.mp3 --model turbo --output-format srt --output-dir ./output
 ```
 
+### HTTP server (OpenAI-compatible)
+
+`metalwhisper serve` keeps one model loaded and answers
+`POST /v1/audio/transcriptions`, the same request as OpenAI's API,
+whisper.cpp's `whisper-server` and speaches. That means any client written for
+those works with it, such as a dictation button.
+
+```bash
+# On a Unix socket (owner-only, mode 0600), e.g. to forward over SSH:
+metalwhisper serve --model turbo --listen ~/.whisper/stt.sock
+
+# Or on a port (default 127.0.0.1:8000):
+metalwhisper serve --model turbo --listen 8000
+
+curl --unix-socket ~/.whisper/stt.sock -F file=@clip.m4a -F prompt="FileTree, Tetra" \
+  localhost/v1/audio/transcriptions
+# {"text":"Open the file tree."}
+```
+
+The request is a multipart form. `file` holds the audio. It can also carry
+`prompt` (the initial prompt, for vocabulary), `language` (a code such as
+`en`; the default comes from `--language`, else auto-detect) and
+`response_format`, which is `json` (default, `{"text": ...}`) or `text`.
+Errors use OpenAI's shape, `{"error": {"message": ...}}`. `GET /health`
+answers once the model has loaded. The model loads before the server starts
+listening.
+
+Requests are served one at a time. The default beam size is 1 (greedy) for
+the lowest latency on short recordings; pass `--beam-size` to change it.
+Other options: `--compute-type`, `--hotwords`, `--vad-filter`, `--verbose`
+(logs each request), `--help`. WAV, M4A, MP3, FLAC and CAF decode natively.
+WebM/Opus, which Chrome and Firefox record, needs `ffmpeg` on `PATH`.
+
 ### All CLI options
 
 ```
@@ -405,6 +438,9 @@ src/
   MWHelpers.h/.mm         Internal utilities
 cli/
   metalwhisper.mm         CLI entry point
+  mw_cli_common.h/.mm     Helpers shared by the CLI and `serve`
+  mw_serve.h/.mm          `metalwhisper serve`: sockets, requests, transcription
+  serve/MWServeHTTP.*     HTTP/1.1 and multipart parsing (plain C++)
 tests/
   test_m*.mm              Test suites (~134 tests)
 ```
@@ -425,7 +461,6 @@ tests/
 - ANE (Apple Neural Engine) acceleration
 - Real-time microphone transcription
 - Speaker diarization
-- OpenAI-compatible API server
 
 ## License
 

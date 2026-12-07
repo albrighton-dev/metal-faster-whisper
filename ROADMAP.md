@@ -919,7 +919,7 @@ Reference outputs from Python faster-whisper stored alongside in `tests/data/ref
 | Batched inference | M7 | No | No | No |
 | Speaker diarization | Future (M14) | Yes (SpeakerKit) | Basic (stereo) | No |
 | CLI tool | M8 | Yes (Homebrew) | Yes | Yes |
-| OpenAI API server | Future (M15) | Yes | No | No |
+| OpenAI API server | Partial (M15: `serve`, transcriptions only) | Yes | No | No |
 | Custom vocabulary | Via hotwords | Yes (Pro) | No | No |
 | Subtitle export | M8 (SRT/VTT/JSON) | No | SRT/VTT/CSV | Via -f flag |
 | Quantization | int8/int8_f16 (CT2) | OD-MBP (0.6 GB) | GGML Q4-Q8 | 4-bit/8-bit |
@@ -990,15 +990,16 @@ These are stretch goals informed by competitive analysis. They are not in the cr
 **Goal:** Run a local HTTP server implementing the OpenAI Audio API, so any OpenAI SDK client can use MetalWhisper for transcription.
 
 **Tasks:**
-- M15.1: HTTP server (GCDWebServer or custom, single-threaded)
-- M15.2: `POST /v1/audio/transcriptions` endpoint (multipart file upload)
-- M15.3: `POST /v1/audio/translations` endpoint
-- M15.4: Response format matching OpenAI API (JSON with text, segments, words)
-- M15.5: CLI mode: `metalwhisper serve --port 8080 --model large-v3`
+- [x] M15.1: HTTP server: custom, one request at a time on a GCD serial queue (`cli/mw_serve.mm`; parsing in `cli/serve/MWServeHTTP.cpp`). Unix socket or TCP.
+- [x] M15.2: `POST /v1/audio/transcriptions` endpoint (multipart file upload; `prompt`, `language`, `response_format`)
+- [ ] M15.3: `POST /v1/audio/translations` endpoint — not done
+- [ ] M15.4: Response format matching OpenAI API — partial: `json` (`{"text"}`) and `text`; `verbose_json` (segments, words), `srt` and `vtt` not done
+- [x] M15.5: CLI mode: `metalwhisper serve --model turbo --listen <socket|host:port|port>` (default 127.0.0.1:8000)
 
 **Tests:**
-- [ ] `e2e_server_transcribe`: `curl -X POST localhost:8080/v1/audio/transcriptions -F file=@audio.wav` → correct JSON response
-- [ ] `e2e_server_openai_sdk`: Python `openai.Audio.transcribe()` with `base_url=localhost:8080` → works
+- [x] `test_serve_http` (Tier 1, plain C++): request head, multipart, JSON escaping, listen addresses, UTF-8 truncation, extensions, language codes — 41 tests, adversarial cases included. Passes under ASan+UBSan and TSan (built with g++ on Linux, since the parser has no Apple dependencies).
+- [ ] `e2e_server_transcribe`: `curl -X POST localhost:8000/v1/audio/transcriptions -F file=@audio.wav` → correct JSON response. Not yet run: `serve` was written in a Linux session with no Mac to build or run it on.
+- [ ] `e2e_server_openai_sdk`: Python `openai.Audio.transcribe()` with `base_url=localhost:8000` → works. Not yet run, as above.
 
 ---
 

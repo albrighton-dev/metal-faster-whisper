@@ -12,6 +12,9 @@ metalwhisper \- transcribe audio using Whisper on Apple Silicon
 \fB\-\-list\-models\fR
 .br
 command | \fBmetalwhisper\fR [\fIOPTIONS\fR] \fB\-\fR
+.br
+.B metalwhisper serve
+\fB\-\-model\fR \fIalias\fR [\fB\-\-listen\fR \fIsocket\fR|\fIhost:port\fR|\fIport\fR] [\fISERVE OPTIONS\fR]
 .SH DESCRIPTION
 .B metalwhisper
 transcribes audio files to text using OpenAI Whisper models running natively
@@ -118,6 +121,30 @@ Print version number and exit.
 \fB\-\fR
 Read audio from standard input. The input must be in WAV format. A temporary
 file is created and cleaned up on exit (including on SIGINT/SIGTERM).
+.SH SERVE
+.B metalwhisper serve
+keeps one model loaded and answers OpenAI-compatible
+.B POST /v1/audio/transcriptions
+requests: a multipart form with the audio in \fBfile\fR, and optional
+\fBprompt\fR, \fBlanguage\fR and \fBresponse_format\fR (\fBjson\fR or \fBtext\fR).
+.B GET /health
+answers once the model is loaded. Requests are served one at a time.
+.TP
+.BR \-\-listen " " \fIaddr\fR
+A Unix socket path (created mode 0600), \fIhost\fR:\fIport\fR, or a port on
+127.0.0.1. Default: 127.0.0.1:8000.
+.TP
+.BR \-\-beam\-size " " \fIn\fR
+Default 1 (greedy), for the lowest latency on short recordings.
+.TP
+.BR \-\-language " " \fIcode\fR
+Language when a request names none. Default: auto-detect.
+.PP
+\fB\-\-model\fR, \fB\-\-compute\-type\fR, \fB\-\-hotwords\fR, \fB\-\-vad\-filter\fR,
+\fB\-\-vad\-model\fR and \fB\-\-verbose\fR work as above (\fB\-\-verbose\fR logs each
+request). WebM/Opus uploads need
+.BR ffmpeg (1)
+on PATH.
 .SH EXIT STATUS
 .TP
 .B 0

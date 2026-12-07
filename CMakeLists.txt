@@ -85,7 +85,12 @@ set_target_properties(MetalWhisper PROPERTIES
 # ── CLI tool ─────────────────────────────────────────────────────────────────
 # Target name mw_cli avoids case-insensitive collision with MetalWhisper on macOS.
 # OUTPUT_NAME produces the desired "metalwhisper" binary.
-add_executable(mw_cli cli/metalwhisper.mm)
+add_executable(mw_cli
+    cli/metalwhisper.mm
+    cli/mw_cli_common.mm
+    cli/mw_serve.mm
+    cli/serve/MWServeHTTP.cpp
+)
 target_link_libraries(mw_cli
     PRIVATE
         MetalWhisper
@@ -93,7 +98,7 @@ target_link_libraries(mw_cli
         ${AVFOUNDATION_FRAMEWORK}
         ${COREMEDIA_FRAMEWORK}
 )
-target_compile_options(mw_cli PRIVATE -fno-objc-arc)
+target_compile_options(mw_cli PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc>)
 set_target_properties(mw_cli PROPERTIES
     OUTPUT_NAME metalwhisper
     INSTALL_RPATH "@loader_path/../lib"
@@ -124,6 +129,10 @@ foreach(test_source ${MW_TESTS})
         MACOSX_RPATH ON
     )
 endforeach()
+
+# Plain C++ tests for `metalwhisper serve`'s HTTP parsing (no model, no GPU).
+add_executable(test_serve_http tests/test_serve_http.cpp cli/serve/MWServeHTTP.cpp)
+target_include_directories(test_serve_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/serve)
 
 # ── Install rules ────────────────────────────────────────────────────────────
 include(GNUInstallDirs)
