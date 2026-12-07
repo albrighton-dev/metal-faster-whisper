@@ -60,6 +60,11 @@ constexpr size_t kLeadInSamples = kStreamSampleRate * 3 / 10;
 /// Only reached if transcription falls far behind the client.
 constexpr size_t kMaxPendingSamples = kStreamSampleRate * 60;
 
+/// Longest whole recording a session keeps for a final pass with the main
+/// model (serve --live-model): 10 minutes, ~19 MB as 16-bit samples. Longer
+/// streams keep the live model's text instead.
+constexpr size_t kMaxRecordingSamples = kStreamSampleRate * 60 * 10;
+
 /// Committed text passed back as prompt context for the next utterance.
 constexpr size_t kPromptContextBytes = 400;
 
@@ -135,6 +140,27 @@ public:
     /// Committed and partial text joined.
     std::string text() const;
 
+    /// Also keep every sample appended from now on (up to
+    /// kMaxRecordingSamples), for a final pass over the whole recording.
+    void keepRecording() { keepRecording_ = true; }
+
+    /// Whether the whole recording was kept: keepRecording() was called
+    /// (before any audio arrived), the stream stayed within
+    /// kMaxRecordingSamples, and some audio arrived.
+    bool hasRecording() const {
+        return keepRecording_ && !recordingTruncated_ && !recording_.empty();
+    }
+
+    /// The kept recording as float samples in [-1, 1).
+    std::vector<float> recording() const;
+
+    /// Replaces the text with the final pass's: committed becomes `text`,
+    /// the partial and any pending audio are dropped.
+    void finish(const std::string &text);
+
+    /// The client's prompt (vocabulary), without committed-text context.
+    const std::string &prompt() const { return prompt_; }
+
     /// Seconds of audio received in total.
     double receivedSeconds() const { return (double)received_ / kStreamSampleRate; }
 
@@ -161,6 +187,9 @@ private:
     unsigned char oddByte_ = 0;
     std::string committed_;
     std::string partial_;
+    bool keepRecording_ = false;
+    bool recordingTruncated_ = false;
+    std::vector<int16_t> recording_;
 };
 
 /// What a /v1/audio/streams path names.

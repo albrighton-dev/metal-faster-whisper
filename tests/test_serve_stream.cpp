@@ -519,6 +519,130 @@ static void test_tail_prefers_word_boundary() {
     CHECK("test_tail_prefers_word_boundary", utf8Tail("hello brave new world", 12) == "new world");
 }
 
+// ── Whole recording (serve --live-model) ────────────────────────────────────
+
+static void test_recording_off_by_default() {
+    StreamSession s("", "");
+    s.appendPcm16(pcm16({1, 2, 3}));
+    CHECK("test_recording_off_by_default", !s.hasRecording() && s.recording().empty());
+}
+
+static void test_recording_empty_until_audio() {
+    StreamSession s("", "");
+    s.keepRecording();
+    CHECK("test_recording_empty_until_audio", !s.hasRecording());
+}
+
+static void test_recording_keeps_every_sample_across_drops() {
+    StreamSession s("", "");
+    s.keepRecording();
+    s.appendPcm16(pcm16({16384, -16384}));
+    StepPlan drop;
+    drop.kind = StepKind::Drop;
+    drop.consume = 2;
+    s.apply(drop, "");
+    s.appendPcm16(pcm16({8192}));
+    std::vector<float> r = s.recording();
+    CHECK("test_recording_keeps_every_sample_across_drops",
+          s.hasRecording() && s.audio().size() == 1 && r.size() == 3 && near(r[0], 0.5f) &&
+              near(r[1], -0.5f) && near(r[2], 0.25f));
+}
+
+static void test_recording_joins_odd_bytes() {
+    StreamSession s("", "");
+    s.keepRecording();
+    std::string bytes = pcm16({-32768, 32767});
+    s.appendPcm16(bytes.substr(0, 1));
+    s.appendPcm16(bytes.substr(1));
+    std::vector<float> r = s.recording();
+    CHECK("test_recording_joins_odd_bytes",
+          r.size() == 2 && near(r[0], -1.0f) && near(r[1], 32767.0f / 32768.0f));
+}
+
+static void test_recording_refused_append_keeps_nothing() {
+    StreamSession s("", "");
+    s.keepRecording();
+    bool ok = s.appendPcm16(std::string((kMaxPendingSamples + 1) * 2, '\0'));
+    CHECK("test_recording_refused_append_keeps_nothing", !ok && !s.hasRecording());
+}
+
+static void test_recording_exactly_at_limit_is_kept() {
+    StreamSession s("", "");
+    s.keepRecording();
+    const std::string chunk(kMaxPendingSamples * 2, '\0');
+    StepPlan drop;
+    drop.kind = StepKind::Drop;
+    drop.consume = kMaxPendingSamples;
+    for (size_t held = 0; held < kMaxRecordingSamples; held += kMaxPendingSamples) {
+        s.appendPcm16(chunk);
+        s.apply(drop, "");
+    }
+    CHECK("test_recording_exactly_at_limit_is_kept",
+          s.hasRecording() && s.recording().size() == kMaxRecordingSamples);
+}
+
+static void test_recording_one_over_limit_is_dropped() {
+    StreamSession s("", "");
+    s.keepRecording();
+    const std::string chunk(kMaxPendingSamples * 2, '\0');
+    StepPlan drop;
+    drop.kind = StepKind::Drop;
+    drop.consume = kMaxPendingSamples;
+    for (size_t held = 0; held < kMaxRecordingSamples; held += kMaxPendingSamples) {
+        s.appendPcm16(chunk);
+        s.apply(drop, "");
+    }
+    bool ok = s.appendPcm16(pcm16({1}));
+    s.appendPcm16(pcm16({2}));
+    CHECK("test_recording_one_over_limit_is_dropped",
+          ok && !s.hasRecording() && s.recording().empty() && s.audio().size() == 2);
+}
+
+static void test_finish_replaces_text_and_drops_audio() {
+    StreamSession s("", "");
+    s.appendPcm16(pcm16({1, 2, 3}));
+    StepPlan commit;
+    commit.kind = StepKind::Commit;
+    commit.end = 1;
+    commit.consume = 1;
+    s.apply(commit, "live words");
+    StepPlan partial;
+    partial.kind = StepKind::Partial;
+    s.apply(partial, "more");
+    s.finish("  Accurate   words. ");
+    CHECK("test_finish_replaces_text_and_drops_audio",
+          s.committed() == "Accurate words." && s.partial().empty() && s.audio().empty() &&
+              s.text() == "Accurate words." && !s.wantsStep());
+}
+
+static void test_finish_empty_clears_text() {
+    StreamSession s("", "");
+    StepPlan commit;
+    commit.kind = StepKind::Commit;
+    s.apply(commit, "live words");
+    s.finish("");
+    CHECK("test_finish_empty_clears_text", s.committed().empty() && s.text().empty());
+}
+
+static void test_finish_caps_text_keeping_newest() {
+    StreamSession s("", "");
+    std::string big(kMaxStreamTextBytes + 100, 'a');
+    big += " end";
+    s.finish(big);
+    CHECK("test_finish_caps_text_keeping_newest",
+          s.committed().size() <= kMaxStreamTextBytes &&
+              s.committed().compare(s.committed().size() - 4, 4, " end") == 0);
+}
+
+static void test_prompt_accessor_has_no_context() {
+    StreamSession s("", "Tetra, harness");
+    StepPlan commit;
+    commit.kind = StepKind::Commit;
+    s.apply(commit, "said before");
+    CHECK("test_prompt_accessor_has_no_context",
+          s.prompt() == "Tetra, harness" && s.decodePrompt() != s.prompt());
+}
+
 int main() {
     std::printf("=== serve stream tests ===\n");
     test_plan_zero_samples_is_idle();
@@ -577,6 +701,17 @@ int main() {
     test_tail_zero_bytes_is_empty();
     test_tail_does_not_split_characters();
     test_tail_prefers_word_boundary();
+    test_recording_off_by_default();
+    test_recording_empty_until_audio();
+    test_recording_keeps_every_sample_across_drops();
+    test_recording_joins_odd_bytes();
+    test_recording_refused_append_keeps_nothing();
+    test_recording_exactly_at_limit_is_kept();
+    test_recording_one_over_limit_is_dropped();
+    test_finish_replaces_text_and_drops_audio();
+    test_finish_empty_clears_text();
+    test_finish_caps_text_keeping_newest();
+    test_prompt_accessor_has_no_context();
     std::printf("\n%d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

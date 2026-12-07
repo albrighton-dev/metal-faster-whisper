@@ -129,8 +129,15 @@ bool StreamSession::appendPcm16(const std::string &bytes) {
 
     audio_.reserve(audio_.size() + count);
     size_t i = 0;
-    auto sample = [](unsigned char lo, unsigned char hi) {
+    const bool record = keepRecording_ && !recordingTruncated_;
+    if (record && recording_.size() + count > kMaxRecordingSamples) {
+        recordingTruncated_ = true;
+        std::vector<int16_t>().swap(recording_);
+    }
+    const bool keep = keepRecording_ && !recordingTruncated_;
+    auto sample = [&](unsigned char lo, unsigned char hi) {
         const int16_t v = (int16_t)(uint16_t)(lo | (hi << 8));
+        if (keep) recording_.push_back(v);
         return (float)v / 32768.0f;
     };
     if (hasOddByte_ && !bytes.empty()) {
@@ -181,6 +188,21 @@ std::string StreamSession::decodePrompt() const {
 }
 
 std::string StreamSession::text() const { return joinText(committed_, partial_); }
+
+std::vector<float> StreamSession::recording() const {
+    std::vector<float> out;
+    out.reserve(recording_.size());
+    for (int16_t v : recording_) out.push_back((float)v / 32768.0f);
+    return out;
+}
+
+void StreamSession::finish(const std::string &text) {
+    const std::string tidy = tidyTranscript(text);
+    committed_ = tidy.size() > kMaxStreamTextBytes ? utf8Tail(tidy, kMaxStreamTextBytes) : tidy;
+    partial_.clear();
+    audio_.clear();
+    stepped_ = 0;
+}
 
 std::string StreamSession::stateJson(const std::string &id, bool done) const {
     return "{\"id\":" + jsonString(id) + ",\"text\":" + jsonString(text()) +
