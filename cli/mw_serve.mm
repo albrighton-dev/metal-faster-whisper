@@ -108,6 +108,7 @@ struct ServeOptions {
     std::string language;
     std::string hotwords;
     bool vadFilter = false;
+    bool flashAttention = false;
     std::string vadModelPath;
     bool verbose = false;
 };
@@ -160,6 +161,7 @@ void printServeUsage(FILE *out) {
         "                           (default: auto-detect)\n"
         "  --hotwords <text>        Words to bias every transcription toward\n"
         "  --vad-filter             Skip silence with Silero VAD\n"
+        "  --flash-attention        Use the Metal Flash Attention kernels\n"
         "  --vad-model <path>       Silero VAD ONNX model (auto-resolved)\n"
         "  --verbose                Log each request to stderr\n"
         "  --help                   Show this help\n"
@@ -216,6 +218,8 @@ bool parseServeArgs(int argc, const char *argv[], ServeOptions &opts) {
             const char *v = value(arg);
             if (!v) return false;
             opts.hotwords = v;
+        } else if (strcmp(arg, "--flash-attention") == 0) {
+            opts.flashAttention = true;
         } else if (strcmp(arg, "--vad-filter") == 0) {
             opts.vadFilter = true;
         } else if (strcmp(arg, "--vad-model") == 0) {
@@ -926,6 +930,7 @@ int MWRunServe(int argc, const char *argv[]) {
     }
     MWTranscriber *transcriber = [[MWTranscriber alloc] initWithModelPath:modelPath
                                                               computeType:opts.computeType
+                                                           flashAttention:opts.flashAttention
                                                                     error:&error];
     if (!transcriber) {
         fprintf(stderr, "Error: Failed to load model: %s\n", [[error localizedDescription] UTF8String]);
