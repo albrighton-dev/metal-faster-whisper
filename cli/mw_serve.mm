@@ -551,6 +551,21 @@ std::vector<float> speechProbabilities(const std::vector<float> &audio) {
 
 void scheduleStep(std::shared_ptr<StreamSession> session);
 
+/// One stderr line per stream step (--verbose): what it decided, on how much
+/// audio, how much of it the VAD called speech, how long each part took and
+/// what it heard. For finding out why live text is slow or missing.
+void logStep(const StepPlan &plan, const std::vector<float> &probs, size_t samples, bool final,
+             double vadSeconds, double decodeSeconds, const std::string &text) {
+    static const char *const kKinds[] = {"idle", "partial", "commit", "drop"};
+    const size_t kind = (size_t)plan.kind;
+    size_t speech = 0;
+    for (float p : probs) speech += p >= kSpeechThreshold ? 1 : 0;
+    fprintf(stderr, "stream step%s: %s, %.2fs audio, %zu/%zu windows speech (%s), vad %.0f ms, decode %.0f ms: \"%s\"\n",
+            final ? " (end)" : "", kind < sizeof kKinds / sizeof *kKinds ? kKinds[kind] : "?",
+            (double)samples / kStreamSampleRate, speech, probs.size(), gState.vad ? "silero" : "energy",
+            vadSeconds * 1000, decodeSeconds * 1000, text.c_str());
+}
+
 /// One step for `session`: plan on a snapshot of its audio, transcribe if the
 /// plan says so, apply. Call only on gModelQueue. `final` commits everything.
 std::string runStep(const std::shared_ptr<StreamSession> &session, bool final) {
@@ -564,7 +579,10 @@ std::string runStep(const std::shared_ptr<StreamSession> &session, bool final) {
         prompt = session->decodePrompt();
     });
 
-    StepPlan plan = planStep(speechProbabilities(audio), audio.size(), final);
+    const double started = monotonicSeconds();
+    std::vector<float> probs = speechProbabilities(audio);
+    StepPlan plan = planStep(probs, audio.size(), final);
+    const double planned = monotonicSeconds();
     std::string text;
     std::string failure;
     if (plan.kind == StepKind::Partial || plan.kind == StepKind::Commit) {
@@ -576,6 +594,8 @@ std::string runStep(const std::shared_ptr<StreamSession> &session, bool final) {
         // drops its audio so the stream doesn't retry it forever.
         if (!failure.empty() && plan.kind == StepKind::Partial) plan.kind = StepKind::Idle;
     }
+    if (gState.verbose) logStep(plan, probs, audio.size(), final, planned - started,
+                                monotonicSeconds() - planned, text);
 
     __block StepPlan applied = plan;
     __block std::string appliedText = text;
