@@ -37,7 +37,8 @@ pkgs.runCommand "ctranslate2-mps-${version}"
     # Its install name is @rpath/libctranslate2.mps.4.dylib.
     ln -s libctranslate2.mps.${version}.dylib $out/lib/libctranslate2.mps.4.dylib
     ln -s libctranslate2.mps.${version}.dylib $out/lib/libctranslate2.dylib
-    cp -R ${source}/include/ctranslate2 $out/include/
+    # ctranslate2/ plus the half_float/ and nlohmann/ headers it includes.
+    cp -R ${source}/include/. $out/include/
 
     cat > $out/lib/cmake/ctranslate2/ctranslate2-config.cmake <<'CMAKE'
     if(NOT TARGET CTranslate2::ctranslate2)
