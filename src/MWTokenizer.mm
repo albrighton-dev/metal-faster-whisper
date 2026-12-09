@@ -533,10 +533,19 @@ struct MWTokenizerImpl {
     _impl->sotLM = lookup("<|startoflm|>");
     _impl->sotPrev = lookup("<|startofprev|>");
     _impl->noSpeech = lookup("<|nospeech|>");
+    // Older conversions (and English-only models) name it <|nocaptions|>, as
+    // faster-whisper's Tokenizer.no_speech allows.
+    if (_impl->noSpeech == SIZE_MAX) _impl->noSpeech = lookup("<|nocaptions|>");
     _impl->noTimestamps = lookup("<|notimestamps|>");
 
-    // timestamp_begin is <|0.00|>
+    // timestamp_begin is <|0.00|>. Older tokenizer.json files (e.g. some
+    // English-only conversions) leave the timestamp tokens out; they come
+    // straight after <|notimestamps|>, which is how faster-whisper computes
+    // timestamp_begin.
     _impl->timestampBegin = lookup("<|0.00|>");
+    if (_impl->timestampBegin == SIZE_MAX && _impl->noTimestamps != SIZE_MAX) {
+        _impl->timestampBegin = _impl->noTimestamps + 1;
+    }
 
     // Validate critical tokens — eot and sot must be resolved.
     if (_impl->eot == SIZE_MAX || _impl->sot == SIZE_MAX) {

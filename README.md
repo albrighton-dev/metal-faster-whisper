@@ -155,10 +155,24 @@ per step stays bounded however long the stream runs. Without the Silero model
 open; one untouched for 2 minutes is dropped. `GET /health` reports
 `"streaming": true` and which VAD is in use.
 
+Every step transcribes a padded 30 s window, so with a large model each one
+costs the same couple of seconds however short the utterance. For snappier
+live text, add a small model for the steps:
+
+```bash
+metalwhisper serve --model turbo --live-model small.en --language en --listen ~/.whisper/stt.sock
+```
+
+The small model then writes the `committed` and `partial` text while you
+talk, and when the stream ends the main model transcribes the whole recording
+(up to 10 minutes; longer streams keep the small model's text) for the final
+answer. Both models stay loaded, so this costs the small model's memory on top.
+`GET /health` reports `"live_model"`.
+
 Requests are served concurrently, but transcriptions run one at a time. The default beam size is 1 (greedy) for
 the lowest latency on short recordings; pass `--beam-size` to change it.
 Other options: `--compute-type`, `--hotwords`, `--vad-filter`, `--verbose`
-(logs each request), `--help`. WAV, M4A, MP3, FLAC and CAF decode natively.
+(logs each request, each stream step and the memory footprint), `--help`. WAV, M4A, MP3, FLAC and CAF decode natively.
 WebM/Opus, which Chrome and Firefox record, needs `ffmpeg` on `PATH`.
 
 ### All CLI options

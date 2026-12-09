@@ -437,6 +437,10 @@ typedef NS_ENUM(NSInteger, MWComputeType) {
 /// Returns NO and sets *error if reloading fails.
 - (BOOL)reloadModel:(NSError **)error;
 
+/// Hand GPU buffers that CTranslate2's Metal allocator keeps for reuse back
+/// to the system. The model stays loaded; the next call allocates again.
+- (void)releaseCachedMemory;
+
 // --- M0 test method (backward compat) ---
 
 /// Quick test: encode 30s of silence, return output shape as a string

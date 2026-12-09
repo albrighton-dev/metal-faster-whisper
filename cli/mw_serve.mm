@@ -8,15 +8,18 @@
 //
 // Live transcription: /v1/audio/streams sessions take 16 kHz PCM16 audio in
 // pieces and answer with committed + partial text (serve/MWStreamSession.hpp
-// has the protocol and the segmenting rules).
+// has the protocol and the segmenting rules). With --live-model, a smaller
+// model writes that text as you talk, and the main model transcribes the
+// whole recording once the stream ends, for the final text.
 //
 // Queues:
 //   - each connection is served on a concurrent queue (at most
 //     kMaxConnections at once), so a stream's audio keeps flowing while a
 //     transcription runs;
-//   - gModelQueue (serial) runs every transcription and VAD call:
-//     MWTranscriber is not safe for concurrent transcriptions (see
-//     MWTranscriber.h, Fix H2);
+//   - gModelQueue (serial) runs every transcription and VAD call, on both
+//     models: MWTranscriber is not safe for concurrent transcriptions (see
+//     MWTranscriber.h, Fix H2), and both models share CTranslate2's Metal
+//     allocator, which an encode clears;
 //   - gStateQueue (serial) owns the stream sessions. The model queue may
 //     dispatch_sync onto it; it never waits on the model queue.
 //
@@ -41,6 +44,7 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <map>
 #include <memory>
 #include <netdb.h>
@@ -53,6 +57,9 @@
 #include <vector>
 
 using namespace mwserve;
+
+// MWHelpers.h: turns on the library's MWLog lines (generate failures etc.).
+extern BOOL MWDebugLoggingEnabled;
 
 namespace {
 
@@ -108,6 +115,7 @@ struct ServeOptions {
     std::string hotwords;
     bool vadFilter = false;
     std::string vadModelPath;
+    std::string liveModel;                 // "": the main model does live text too
     bool verbose = false;
 };
 
@@ -115,9 +123,11 @@ struct ServeOptions {
 /// read. The transcriber and VAD are used only on gModelQueue.
 struct ServerState {
     MWTranscriber *transcriber = nil;      // retained
+    MWTranscriber *liveTranscriber = nil;  // retained; nil: no --live-model
     MWVoiceActivityDetector *vad = nil;    // retained; nil: energy fallback
     NSDictionary *baseOptions = nil;       // retained
     std::string modelName;
+    std::string liveModelName;
     std::string defaultLanguage;
     std::string socketPath;                // "" for TCP
     bool verbose = false;
@@ -149,6 +159,9 @@ void printServeUsage(FILE *out) {
         "\n"
         "Options:\n"
         "  --model <path|alias>     Model path, alias, or HF repo ID (required)\n"
+        "  --live-model <path|alias>  A smaller, faster model (e.g. small.en) for\n"
+        "                           live streams' text while you talk; --model\n"
+        "                           then transcribes the whole recording at the end\n"
         "  --listen <addr>          A Unix socket path (e.g. ~/.whisper/stt.sock),\n"
         "                           host:port, or a port on 127.0.0.1\n"
         "                           (default: %s)\n"
@@ -185,6 +198,10 @@ bool parseServeArgs(int argc, const char *argv[], ServeOptions &opts) {
             const char *v = value(arg);
             if (!v) return false;
             opts.model = v;
+        } else if (strcmp(arg, "--live-model") == 0) {
+            const char *v = value(arg);
+            if (!v) return false;
+            opts.liveModel = v;
         } else if (strcmp(arg, "--listen") == 0) {
             const char *v = value(arg);
             if (!v) return false;
@@ -406,10 +423,11 @@ NSData *decodeUpload(const FormPart &file, std::string &errorMessage) {
     return samples;
 }
 
-/// Transcribes 16 kHz mono float32 `samples`. Call only on gModelQueue.
-/// Returns "" and sets `text` on success, or an error message.
-std::string decodeText(NSData *samples, const std::string &language, const std::string &prompt,
-                       bool useVadFilter, std::string &text) {
+/// Transcribes 16 kHz mono float32 `samples` with `model` (gState.transcriber
+/// or gState.liveTranscriber). Call only on gModelQueue. Returns "" and sets
+/// `text` on success, or an error message.
+std::string decodeText(MWTranscriber *model, NSData *samples, const std::string &language,
+                       const std::string &prompt, bool useVadFilter, std::string &text) {
     NSMutableDictionary *options = [gState.baseOptions mutableCopy];
     if (!prompt.empty()) options[@"initialPrompt"] = ns(prompt);
     // Stream steps are already cut at pauses; don't run the VAD filter again.
@@ -419,7 +437,7 @@ std::string decodeText(NSData *samples, const std::string &language, const std::
     NSArray<MWTranscriptionSegment *> *segments = nil;
     std::string failure;
     @try {
-        segments = [gState.transcriber transcribeAudio:samples
+        segments = [model transcribeAudio:samples
                                               language:language.empty() ? nil : ns(language)
                                                   task:@"transcribe"
                                                options:options
@@ -499,7 +517,7 @@ std::string transcribe(const RequestHead &head, const std::string &body) {
 
     __block std::string text;
     std::string failure = onModelQueue(^std::string {
-        return decodeText(samples, language, prompt, true, text);
+        return decodeText(gState.transcriber, samples, language, prompt, true, text);
     });
     if (!failure.empty()) return errorResponse(500, failure);
     if (format == "text") return httpResponse(200, "text/plain; charset=utf-8", text);
@@ -551,6 +569,20 @@ std::vector<float> speechProbabilities(const std::vector<float> &audio) {
 
 void scheduleStep(std::shared_ptr<StreamSession> session);
 
+/// The process's memory footprint in MB as Activity Monitor counts it,
+/// GPU buffers included (RSS leaves those out). -1 if unknown.
+long footprintMB() {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (long)(info.phys_footprint / (1024 * 1024));
+}
+
+/// --verbose: the footprint at a point in start-up or after a step.
+void logMemory(const char *when) {
+    if (gState.verbose) fprintf(stderr, "memory: %ld MB %s\n", footprintMB(), when);
+}
+
 /// One stderr line per stream step (--verbose): what it decided, on how much
 /// audio, how much of it the VAD called speech, how long each part took and
 /// what it heard. For finding out why live text is slow or missing.
@@ -560,10 +592,10 @@ void logStep(const StepPlan &plan, const std::vector<float> &probs, size_t sampl
     const size_t kind = (size_t)plan.kind;
     size_t speech = 0;
     for (float p : probs) speech += p >= kSpeechThreshold ? 1 : 0;
-    fprintf(stderr, "stream step%s: %s, %.2fs audio, %zu/%zu windows speech (%s), vad %.0f ms, decode %.0f ms: \"%s\"\n",
+    fprintf(stderr, "stream step%s: %s, %.2fs audio, %zu/%zu windows speech (%s), vad %.0f ms, decode %.0f ms, %ld MB: \"%s\"\n",
             final ? " (end)" : "", kind < sizeof kKinds / sizeof *kKinds ? kKinds[kind] : "?",
             (double)samples / kStreamSampleRate, speech, probs.size(), gState.vad ? "silero" : "energy",
-            vadSeconds * 1000, decodeSeconds * 1000, text.c_str());
+            vadSeconds * 1000, decodeSeconds * 1000, footprintMB(), text.c_str());
 }
 
 /// One step for `session`: plan on a snapshot of its audio, transcribe if the
@@ -589,7 +621,9 @@ std::string runStep(const std::shared_ptr<StreamSession> &session, bool final) {
         NSData *slice = [NSData dataWithBytesNoCopy:(void *)(audio.data() + plan.begin)
                                              length:(plan.end - plan.begin) * sizeof(float)
                                        freeWhenDone:NO];
-        failure = decodeText(slice, language, prompt, false, text);
+        // The live model, if there is one, writes the text as you talk.
+        MWTranscriber *model = gState.liveTranscriber ? gState.liveTranscriber : gState.transcriber;
+        failure = decodeText(model, slice, language, prompt, false, text);
         // A failed partial just keeps the old one; a failed commit still
         // drops its audio so the stream doesn't retry it forever.
         if (!failure.empty() && plan.kind == StepKind::Partial) plan.kind = StepKind::Idle;
@@ -665,6 +699,8 @@ std::string openStream(const RequestHead &head, const std::string &body) {
         }
         std::string id = newStreamId();
         auto session = std::make_shared<StreamSession>(language, prompt);
+        // Kept for the main model's pass over the whole recording at the end.
+        if (gState.liveTranscriber) session->keepRecording();
         session->lastSeen = monotonicSeconds();
         gStreams[id] = session;
         response = httpResponse(201, "application/json", session->stateJson(id, false));
@@ -683,6 +719,51 @@ std::string appendStream(const std::string &id, const std::string &body) {
     });
 }
 
+/// With --live-model: transcribes the stream's whole recording with the main
+/// model and makes that the final text. Returns false (changing nothing) if
+/// there is no whole recording or the pass fails, so the caller finishes
+/// with the live model's text instead. Call only on gModelQueue.
+bool finalPass(const std::shared_ptr<StreamSession> &session) {
+    __block bool have = false;
+    __block std::vector<float> recording;
+    __block std::string language;
+    __block std::string prompt;
+    dispatch_sync(gStateQueue, ^{
+        have = session->hasRecording();
+        if (!have) return;
+        recording = session->recording();
+        language = session->language();
+        prompt = session->prompt();
+    });
+    if (!have) {
+        if (gState.verbose) fprintf(stderr, "stream final pass: no whole recording; keeping the live text\n");
+        return false;
+    }
+
+    NSData *samples = [NSData dataWithBytesNoCopy:recording.data()
+                                           length:recording.size() * sizeof(float)
+                                     freeWhenDone:NO];
+    const double started = monotonicSeconds();
+    std::string text;
+    std::string failure = decodeText(gState.transcriber, samples, language, prompt, true, text);
+    if (gState.verbose) {
+        if (failure.empty()) {
+            fprintf(stderr, "stream final pass: %.2fs audio, %.0f ms, %ld MB: \"%s\"\n",
+                    (double)recording.size() / kStreamSampleRate, (monotonicSeconds() - started) * 1000,
+                    footprintMB(), text.c_str());
+        } else {
+            fprintf(stderr, "stream final pass failed (%s); keeping the live text\n", failure.c_str());
+        }
+    }
+    if (!failure.empty()) return false;
+
+    __block std::string finalText = text;
+    dispatch_sync(gStateQueue, ^{
+        session->finish(finalText);
+    });
+    return true;
+}
+
 std::string endStream(const std::string &id) {
     __block std::shared_ptr<StreamSession> session;
     std::string refused = withStream(id, ^std::string(const std::shared_ptr<StreamSession> &found) {
@@ -696,6 +777,7 @@ std::string endStream(const std::string &id) {
 
     // Runs after any step already queued for this session.
     std::string failure = onModelQueue(^std::string {
+        if (gState.liveTranscriber && finalPass(session)) return std::string();
         return runStep(session, true);
     });
 
@@ -762,7 +844,9 @@ std::string route(const RequestHead &head, const std::string &body) {
         return httpResponse(200, "application/json",
                             "{\"status\":\"ok\",\"model\":" + jsonString(gState.modelName) +
                                 ",\"streaming\":true,\"sample_rate\":" + std::to_string(kStreamSampleRate) +
-                                ",\"vad\":" + jsonString(gState.vad ? "silero" : "energy") + "}");
+                                ",\"vad\":" + jsonString(gState.vad ? "silero" : "energy") +
+                                (gState.liveTranscriber ? ",\"live_model\":" + jsonString(gState.liveModelName) : "") +
+                                "}");
     }
     std::string streamId;
     StreamRoute stream = parseStreamPath(head.path, streamId);
@@ -873,6 +957,28 @@ void removeSocketAndExit(int sig) {
     _exit(sig == SIGTERM || sig == SIGINT ? 0 : 128 + sig);
 }
 
+/// Decodes a second of silence with `model`: the first transcription is much
+/// slower than the rest (Metal pipelines are built on first use), so pay
+/// that before listening rather than on the first dictation.
+void warmUp(MWTranscriber *model, const char *name, const std::string &language) {
+    if (gState.verbose) fprintf(stderr, "Warming up %s...\n", name);
+    @autoreleasepool {
+        std::vector<float> silence(kStreamSampleRate, 0.0f);  // one second
+        NSData *warmup = [NSData dataWithBytesNoCopy:silence.data()
+                                              length:silence.size() * sizeof(float)
+                                        freeWhenDone:NO];
+        std::string ignored;
+        try {
+            std::string failure = decodeText(model, warmup, language, "", false, ignored);
+            if (!failure.empty()) fprintf(stderr, "Warning: Warm-up of %s failed: %s\n", name, failure.c_str());
+        } catch (const std::exception &e) {
+            fprintf(stderr, "Warning: Warm-up of %s failed: %s\n", name, e.what());
+        } catch (...) {
+            fprintf(stderr, "Warning: Warm-up of %s failed\n", name);
+        }
+    }
+}
+
 }  // namespace
 
 int MWRunServe(int argc, const char *argv[]) {
@@ -905,13 +1011,36 @@ int MWRunServe(int argc, const char *argv[]) {
         fprintf(stderr, "Error: %s\n", [[error localizedDescription] UTF8String]);
         return 1;
     }
-    if (opts.verbose) fprintf(stderr, "Loading model from %s...\n", [modelPath UTF8String]);
+    if (opts.verbose) {
+        fprintf(stderr, "memory: %ld MB before loading the model\n", footprintMB());
+        fprintf(stderr, "Loading model from %s...\n", [modelPath UTF8String]);
+    }
     MWTranscriber *transcriber = [[MWTranscriber alloc] initWithModelPath:modelPath
                                                               computeType:opts.computeType
                                                                     error:&error];
     if (!transcriber) {
         fprintf(stderr, "Error: Failed to load model: %s\n", [[error localizedDescription] UTF8String]);
         return 1;
+    }
+
+    if (opts.verbose) fprintf(stderr, "memory: %ld MB after loading the model\n", footprintMB());
+
+    MWTranscriber *liveTranscriber = nil;
+    if (!opts.liveModel.empty()) {
+        NSString *livePath = MWCLIResolveModel(ns(opts.liveModel), opts.verbose, &error);
+        if (livePath) {
+            if (opts.verbose) fprintf(stderr, "Loading live model from %s...\n", [livePath UTF8String]);
+            liveTranscriber = [[MWTranscriber alloc] initWithModelPath:livePath
+                                                           computeType:opts.computeType
+                                                                 error:&error];
+        }
+        if (!liveTranscriber) {
+            fprintf(stderr, "Error: Failed to load the live model: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            [transcriber release];
+            return 1;
+        }
+        if (opts.verbose) fprintf(stderr, "memory: %ld MB after loading the live model\n", footprintMB());
     }
 
     MWVoiceActivityDetector *vad = nil;
@@ -935,33 +1064,30 @@ int MWRunServe(int argc, const char *argv[]) {
     if (opts.vadFilter) base[@"vadModelPath"] = ns(opts.vadModelPath);
 
     gState.transcriber = transcriber;  // owns the +1 from alloc
+    gState.liveTranscriber = liveTranscriber;  // owns the +1 from alloc (or nil)
+    gState.liveModelName = opts.liveModel;
     gState.vad = vad;                  // owns the +1 from alloc (or nil)
     gState.baseOptions = base;         // owns the +1 from alloc
     gState.modelName = opts.model;
     gState.defaultLanguage = opts.language;
     gState.verbose = opts.verbose;
+    // The library's own diagnostics (e.g. a failed generate, which otherwise
+    // just yields no text) go to stderr too.
+    if (opts.verbose) MWDebugLoggingEnabled = YES;
 
-    // The first transcription is much slower than the rest (Metal pipelines
-    // are built on first use). Pay that now, before listening, so the first
-    // dictation doesn't wait for it.
-    if (opts.verbose) fprintf(stderr, "Warming up the model...\n");
-    @autoreleasepool {
-        std::vector<float> silence(kStreamSampleRate, 0.0f);  // one second
-        NSData *warmup = [NSData dataWithBytesNoCopy:silence.data()
-                                              length:silence.size() * sizeof(float)
-                                        freeWhenDone:NO];
-        std::string ignored;
-        try {
-            std::string failure = decodeText(warmup, opts.language, "", false, ignored);
-            if (!failure.empty()) fprintf(stderr, "Warning: Warm-up failed: %s\n", failure.c_str());
-        } catch (const std::exception &e) {
-            fprintf(stderr, "Warning: Warm-up failed: %s\n", e.what());
-        }
-    }
+    warmUp(transcriber, "the model", opts.language);
+    if (liveTranscriber) warmUp(liveTranscriber, "the live model", opts.language);
+    // The warm-up's working buffers stay in the Metal allocator's cache
+    // otherwise; steps take what they need again.
+    logMemory("after the warm-up");
+    [transcriber releaseCachedMemory];
+    logMemory("after releasing cached GPU buffers");
 
     int listenFd = address.isUnix ? listenUnix(address.path) : listenTCP(address.host, address.port);
     if (listenFd < 0) {
         [transcriber release];
+        [liveTranscriber release];
+        gState.liveTranscriber = nil;
         [vad release];
         [base release];
         gState.transcriber = nil;

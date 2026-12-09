@@ -52,6 +52,10 @@ static ctranslate2::ComputeType mwComputeTypeToCT2(MWComputeType type) {
     NSArray<NSNumber *> *_suppressTokensAtBegin;
 
     BOOL _flashAttention;
+
+    // d_model of the last encoder output (its last dimension), so generate
+    // can rebuild the [1, T, d_model] shape. 0 until the first encode.
+    NSUInteger _encoderDModel;
 }
 
 // ── Initializers ────────────────────────────────────────────────────────────
@@ -340,6 +344,7 @@ static ctranslate2::ComputeType mwComputeTypeToCT2(MWComputeType type) {
         const auto& shape = output.shape();
         size_t outElements = 1;
         for (auto dim : shape) outElements *= dim;
+        if (shape.size() == 3 && shape[2] > 0) _encoderDModel = (NSUInteger)shape[2];
 
         return [NSData dataWithBytes:output.data<float>()
                               length:outElements * sizeof(float)];
@@ -743,13 +748,20 @@ static ctranslate2::ComputeType mwComputeTypeToCT2(MWComputeType type) {
         NSUInteger outputFrames = 0;
         NSUInteger dModel = 0;
 
-        // Try known d_model values: 1280 (large/turbo), 512 (base), 384 (small), 192 (tiny)
-        static const NSUInteger kKnownDModels[] = {1280, 512, 384, 192};
-        for (int dm = 0; dm < 4; dm++) {
+        // Prefer the d_model this model's encoder last produced: guessing is
+        // ambiguous (small's 1500 x 768 also divides by 1280, which made
+        // small.en's decodes fail with a (1, 900, 1280) shape).
+        if (_encoderDModel > 0 && encodedElements % _encoderDModel == 0) {
+            dModel = _encoderDModel;
+            outputFrames = encodedElements / dModel;
+        }
+        // Otherwise try the Whisper sizes: 1280 (large/turbo), 1024 (medium),
+        // 768 (small), 512 (base), 384 (tiny).
+        static const NSUInteger kKnownDModels[] = {1280, 1024, 768, 512, 384};
+        for (size_t dm = 0; dModel == 0 && dm < sizeof kKnownDModels / sizeof *kKnownDModels; dm++) {
             if (encodedElements % kKnownDModels[dm] == 0) {
                 dModel = kKnownDModels[dm];
                 outputFrames = encodedElements / dModel;
-                break;
             }
         }
         if (dModel == 0) {
@@ -3059,6 +3071,14 @@ static ctranslate2::ComputeType mwComputeTypeToCT2(MWComputeType type) {
                        [NSString stringWithFormat:@"Failed to reload model: %s", e.what()]);
             return NO;
         }
+    }
+}
+
+- (void)releaseCachedMemory {
+    try {
+        ctranslate2::get_allocator(ctranslate2::Device::MPS).clear_cache();
+    } catch (...) {
+        // Nothing to release, or no MPS device: leave it.
     }
 }
 
